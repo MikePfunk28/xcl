@@ -271,6 +271,7 @@ pub struct Module {
     def_block: Vec<Block>,
     blocks: Vec<Vec<u32>>,
     preserve_block_boundary: Vec<bool>,
+    spin_regions: Vec<Vec<Block>>,
     cur: Block,
     insert_before_term: bool,
     md: Vec<MdDef>,
@@ -302,6 +303,7 @@ impl Module {
             blocks: vec![Vec::new()],
             preserve_block_boundary: vec![false],
             flat_reads: Vec::new(),
+            spin_regions: Vec::new(),
             cur: Block(0),
             insert_before_term: false,
             md: Vec::new(),
@@ -558,6 +560,13 @@ impl Module {
     /// Prevents CFG simplification from merging this block into its predecessor.
     pub fn preserve_block_boundary(&mut self, b: Block) {
         self.preserve_block_boundary[b.0 as usize] = true;
+    }
+    /// Keep both halves' signal and wait in the same dispatch. The join can
+    /// begin the next piece since the exchange slots are checkpointed.
+    pub(super) fn finish_spin_region(&mut self, start: Block, first_new: usize) {
+        let mut region = vec![start];
+        region.extend((first_new..self.blocks.len()).map(|i| Block(i as u32)).filter(|&b| b != self.cur));
+        self.spin_regions.push(region);
     }
     pub fn entry_block(&self) -> Block {
         Block(0)
