@@ -1312,11 +1312,9 @@ impl Lw {
                     return self.vopc_write(d, cmpx, outs, cond);
                 }
                 let ha = half(self, 0, ua);
-                let fa = self.s.f16_to_f32(ha);
-                ua = self.bits(fa);
+                ua = self.f16_bits32(ha);
                 let hb = half(self, 1, ub);
-                let fb = self.s.f16_to_f32(hb);
-                ub = self.bits(fb);
+                ub = self.f16_bits32(hb);
                 "f32"
             }
             "u16" => {

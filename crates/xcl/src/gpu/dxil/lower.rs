@@ -776,6 +776,38 @@ impl Lw {
         let none = self.cmpc(Pred::Eq, r, u32::MAX);
         self.selc(none, u32::MAX, s)
     }
+    /// The bits of the f32 that the half in the low 16 bits of `h` is, built from its sign,
+    /// exponent and mantissa (`emit.rs`'s `f16_bits32`): through `f16_to_f32` a denormal half
+    /// arrives as zero on Intel Arc.
+    pub fn f16_bits32(&mut self, h: Value) -> Value {
+        let m = self.andc(h, 0x3FF);
+        let e = self.lshrc(h, 10);
+        let e = self.andc(e, 31);
+        // a denormal m · 2^-24 with its top bit p = 31 - lz: exponent p + 103, mantissa m << (23 - p)
+        let m1 = self.orc(m, 1);
+        let lz = self.lzcnt(m1);
+        let k = self.c(134);
+        let de = self.sub(k, lz);
+        let de = self.shlc(de, 23);
+        let sh = self.addc(lz, 8u32.wrapping_neg());
+        let dm = self.shl(m, sh);
+        let dm = self.andc(dm, 0x7F_FFFF);
+        let den = self.or(de, dm);
+        let mz = self.cmpc(Pred::Eq, m, 0);
+        let den = self.selc(mz, 0, den);
+        let top = self.cmpc(Pred::Eq, e, 31);
+        let bias = self.c(112);
+        let bias = self.selc(top, 224, bias);
+        let ne = self.add(e, bias);
+        let ne = self.shlc(ne, 23);
+        let nm = self.shlc(m, 13);
+        let nrm = self.or(ne, nm);
+        let ez = self.cmpc(Pred::Eq, e, 0);
+        let v = self.sel(ez, den, nrm);
+        let sign = self.andc(h, 0x8000);
+        let sign = self.shlc(sign, 16);
+        self.or(sign, v)
+    }
     pub fn reversebits(&mut self, a: Value) -> Value {
         if let Some(v) = self.s.m.const_u64(a) {
             return self.c((v as u32).reverse_bits());
