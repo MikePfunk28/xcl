@@ -860,22 +860,7 @@ impl Lw {
             self.s.try_finish_graphics(g.io, info)
         } else if limit > 0 && (native_w32 || split_tid.is_some()) && hw == 32 {
             self.s.m.optimize();
-            // A single split wave64 meets its other half through group-shared counters its entry
-            // zeroes (`Partner::Spin`), and the exchange's running number counts from the
-            // program's start: a later piece of a chain, a new dispatch, would wait for counts
-            // its own counters never reach. Such a program stays whole.
-            if split_tid.is_some() && self.partner == Partner::Spin {
-                let size: usize = (0..self.s.m.block_count()).map(|b| self.s.m.block_insts(Block(b as u32)).len()).sum();
-                if size > limit {
-                    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-                    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if n < 4 || n.is_power_of_two() {
-                        crate::xlog_info!("compute split: a split wave64 compute program of {size} instructions stays whole: its halves exchange through group-shared counters a later dispatch would start again at zero ({} so far)", n + 1);
-                    }
-                }
-            } else {
-                dispatch_chain = self.s.split_compute(numthreads, split_tid, limit).map(std::sync::Arc::new);
-            }
+            dispatch_chain = self.s.split_compute(numthreads, split_tid, limit).map(std::sync::Arc::new);
             self.s.finish_optimized(numthreads, Some(hw))
         } else {
             self.s.try_finish(numthreads, Some(hw))

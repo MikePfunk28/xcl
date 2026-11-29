@@ -141,10 +141,11 @@ impl Shader {
         let lds = self.m.globals.iter().position(|g| g.name == "xcl_lds");
         if lds.is_some() && split_tid.is_none() && total != 32 { return None; }
         let has_xs = split_tid.is_some() && self.m.globals.iter().any(|g| g.name == "xcl_xs");
+        let has_xc = split_tid.is_some() && self.m.globals.iter().any(|g| g.name == "xcl_xc");
+        let uses_spin = split_tid.is_some() && (has_xc || !self.m.spin_regions.is_empty());
         let multi = split_tid.is_some() && total > 64 && (has_xs || lds.is_some());
         if self.m.globals.iter().any(|g| !g.constant && g.name != "xcl_lds"
-            && !(split_tid.is_some() && matches!(g.name.as_str(), "xcl_xw" | "xcl_xs" | "xcl_wt"))
-            && !(multi && g.name == "xcl_xc"))
+            && !(split_tid.is_some() && matches!(g.name.as_str(), "xcl_xw" | "xcl_xs" | "xcl_wt" | "xcl_xc")))
         {
             return None;
         }
@@ -175,17 +176,17 @@ impl Shader {
                     }
                     Op::Call(f, args) if lds.is_some() && self.m.funcs[*f as usize].name == "dx.op.barrier"
                         && self.m.const_u64(args[1]) == Some(crate::gpu::dxil::ops::barrier::GROUP_SYNC as u64) => {}
-                    Op::AtomicRmw(super::RmwOp::Add, p, _) if multi && root_is(*p, "xcl_xc") => {}
-                    Op::Load(p, _) | Op::Store(p, _, _) if multi && root_is(*p, "xcl_xs") => {}
-                    Op::Call(f, args) if multi && spins.contains(&Block(b as u32))
+                    Op::AtomicRmw(super::RmwOp::Add, p, _) | Op::CmpXchg(p, _, _) if uses_spin && root_is(*p, "xcl_xc") => {}
+                    Op::Load(p, _) | Op::Store(p, _, _) if uses_spin && root_is(*p, "xcl_xs") => {}
+                    Op::Call(f, args) if uses_spin && spins.contains(&Block(b as u32))
                         && self.m.funcs[*f as usize].name == "dx.op.barrier"
                         && self.m.const_u64(args[1]) == Some(crate::gpu::dxil::ops::barrier::TGSM_FENCE as u64) => {}
                     Op::Alloca(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => return None,
-                    Op::Store(..) if has_xs && !multi && exchange <= 1 => exchange = 1,
+                    Op::Store(..) if has_xs && !uses_spin && exchange <= 1 => exchange = 1,
                     Op::Load(p, _) if self.m.global_root(*p).is_some_and(|g| self.m.globals[g].constant) => {}
-                    Op::Load(..) if has_xs && !multi && matches!(exchange, 2 | 3) => exchange = 3,
+                    Op::Load(..) if has_xs && !uses_spin && matches!(exchange, 2 | 3) => exchange = 3,
                     Op::Load(..) | Op::Store(..) => return None,
-                    Op::Call(f, args) if has_xs && self.m.funcs[*f as usize].name == "dx.op.barrier"
+                    Op::Call(f, args) if has_xs && !uses_spin && self.m.funcs[*f as usize].name == "dx.op.barrier"
                             && self.m.const_u64(args[1]) == Some(crate::gpu::dxil::ops::barrier::GROUP_SYNC as u64) => {
                         exchange = match exchange { 1 => 2, 3 => 0, _ => return None };
                     }
@@ -226,7 +227,7 @@ impl Shader {
         }
         (stride, slots) = self.m.reuse_piece_slots(&plan, &slots)?;
         let mut shared = Vec::new();
-        if multi {
+        if uses_spin {
             for (i, g) in self.m.globals.iter().enumerate().filter(|(_, g)| matches!(g.name.as_str(), "xcl_xc" | "xcl_xs")) {
                 let TypeDef::Array(n, _) = self.m.types[g.ty.0 as usize] else { return None };
                 shared.push((Value::Global(i as u32), u32::try_from(n).ok()?, stride));
@@ -806,9 +807,9 @@ impl Module {
                 cost += components[i].0;
                 i += 1;
             }
-            // A single component may exceed the soft target and occupy its own piece.
-            // A span joining a peer signal to its wait must fit within the target.
-            let cap = if first + 1 == i { limit.saturating_mul(4) } else { limit };
+            // An indivisible component, spin region, or non-uniform span may
+            // exceed the soft target and occupy its own piece up to 4x limit.
+            let cap = limit.saturating_mul(4);
             if cost > cap { return None; }
             if used != 0 && used + cost > limit {
                 blocks.push(Vec::new());
@@ -1120,10 +1121,7 @@ mod tests {
         let chain = lw.s.split_compute(geometry, split.then_some(tid), 40);
         let whole = lw.s.finish_optimized(geometry, Some(32)).unwrap();
         crate::gpu::dxil::validate::validate(&whole).expect("valid unsplit fixture");
-        let chain = if split {
-            assert!(chain.is_none(), "a split wave64 that exchanges through counters stays whole");
-            None
-        } else {
+        let chain = Some({
             let chain = chain.expect("split the synthetic program");
             assert!(chain.pieces.len() >= 3);
             let has_memory_binding: Vec<_> = chain.pieces.iter().map(|piece| {
@@ -1131,10 +1129,12 @@ mod tests {
                     .contains("ResBind { i32 2, i32 2, i32 0, i8 1 }")
             }).collect();
             assert!(has_memory_binding.iter().any(|&present| present));
-            assert!(has_memory_binding.iter().any(|&present| !present),
-                "pieces that only transport scratch must omit the title-memory binding");
-            Some(chain)
-        };
+            if !split {
+                assert!(has_memory_binding.iter().any(|&present| !present),
+                    "pieces that only transport scratch must omit the title-memory binding");
+            }
+            chain
+        });
         if !runner::wave32_supported().unwrap_or(false) {
             runner::skip_test("no wave32 GPU");
             return;
