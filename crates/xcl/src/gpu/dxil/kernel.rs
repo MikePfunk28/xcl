@@ -977,9 +977,13 @@ fn a_split_wave64_compute_program_stays_whole() {
     lw.s.raw_store(mem, offset, &[late]);
     lw.s.m.ret();
     lw.s.m.optimize();
-    assert!(lw.s.m.dispatch_plan(64).is_some(), "the program could be cut");
+    assert!(lw.s.m.dispatch_plan(64, None).is_some(), "the program could be cut");
     let program = lw.finish_dispatch(threads, 32, 64, Some(tid)).unwrap();
-    assert!(program.dispatch_chain.is_none());
+    let chain = program.dispatch_chain.as_ref().expect("split wave64 chain");
+    assert!(chain.pieces.len() > 1);
+    for piece in &chain.pieces {
+        super::validate::validate(piece).expect("valid split wave64 chain piece");
+    }
     super::validate::validate(&program.dxil).expect("valid split wave64 whole shader");
 }
 
