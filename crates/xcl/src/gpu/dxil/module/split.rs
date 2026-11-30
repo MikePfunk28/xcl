@@ -1543,15 +1543,10 @@ mod tests {
             let plan = lw.s.m.dispatch_plan(64, None).expect("partition branch fixture");
             let stage = |b| plan.blocks.iter().position(|blocks| blocks.contains(&b)).unwrap();
             assert!(plan.edges.iter().any(|edge| stage(edge.to) > stage(edge.from) + 1), "exercise a forward skip over an intermediate piece");
-            let chain = lw.s.split_compute(geometry, split.then_some(tid), 64);
-            let chain = if split {
-                assert!(chain.is_none(), "a split wave64 that exchanges through counters stays whole");
-                None
-            } else {
-                let chain = chain.expect("split branch fixture");
-                assert!(chain.pieces.len() >= 3);
-                Some(chain)
-            };
+            let chain = lw.s.split_compute(geometry, split.then_some(tid), 64)
+                .expect("split branch fixture");
+            assert!(chain.pieces.len() >= 3);
+            let chain = Some(chain);
             let whole = lw.s.finish_optimized(geometry, Some(32)).unwrap();
             crate::gpu::dxil::validate::validate(&whole).expect("valid unsplit fixture");
             if !gpu {
