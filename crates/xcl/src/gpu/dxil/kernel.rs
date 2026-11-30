@@ -316,6 +316,7 @@ fn translate_on_this_thread(
         }
     }
     let compute = matches!(entry, Entry::Compute(_));
+    let mesh = matches!(entry, Entry::Mesh(_));
     let split = o.wave64 && o.split && !gfx;
     // split wave64 LDS keeps the console wave's order through the halves' meets (`Lw::writes_lds`,
     // `lanes::lds_in_order`); `XCL_X_LDS_ORDER=0` leaves that out, and the HLSL path takes it
@@ -374,6 +375,10 @@ fn translate_on_this_thread(
         Entry::Mesh(ms) => {
             let (tid, _) = lw.setup_lanes_compute([ms.threads, 1, 1], uses_lds);
             lw.safe_barrier_init();
+            // a two-pass mesh program's producer is a compute dispatch: it can run as a chain
+            if split && ms.threads != 0 && ms.threads % 64 == 0 && (!uses_lds || ms.threads == 64) {
+                split_tid = Some(tid);
+            }
             mesh_init(&mut lw, ms, tid, io);
             [ms.threads, 1, 1]
         }
@@ -626,7 +631,7 @@ fn translate_on_this_thread(
     lw.s.m.set_block(prologue);
     lw.s.m.br(first);
     let hw = if split || !o.wave64 { 32 } else { 64 };
-    let limit = if compute && (!split || split_tid.is_some()) { dispatch_piece_limit() } else { 0 };
+    let limit = if (compute && (!split || split_tid.is_some())) || (mesh && split_tid.is_some()) { dispatch_piece_limit() } else { 0 };
     lw.finish_dispatch(numthreads, hw, limit, split_tid)
 }
 
