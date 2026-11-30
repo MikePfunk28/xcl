@@ -1010,7 +1010,7 @@ mod tests {
         lw.s.raw_store(mem, dest, &[value]);
         lw.s.m.ret();
         lw.s.m.optimize();
-        let plan = lw.s.m.dispatch_plan(32).unwrap();
+        let plan = lw.s.m.dispatch_plan(32, None).unwrap();
         assert!(plan.edges.iter().any(|edge| edge.live.contains(&old)));
         let chain = lw.s.split_compute(geometry, None, 32).expect("admit a UAV ADD");
         let whole = lw.s.finish_optimized(geometry, Some(32)).unwrap();
@@ -1047,11 +1047,11 @@ mod tests {
             s.m.set_block(next);
         }
         s.m.ret();
-        assert!(s.m.dispatch_plan(16).is_some());
+        assert!(s.m.dispatch_plan(16, None).is_some());
         // A different group could be waiting on this very increment.
         s.m.set_insert_before_term(true);
         s.raw_atomic(mem, AtomicOp::Add, zero, one);
-        assert!(s.m.dispatch_plan(16).is_none());
+        assert!(s.m.dispatch_plan(16, None).is_none());
     }
 
     /// 64 threads: a single split wave64, whose halves exchange through group-shared counters
