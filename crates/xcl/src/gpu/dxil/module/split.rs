@@ -144,7 +144,13 @@ impl Shader {
         let has_xc = split_tid.is_some() && self.m.globals.iter().any(|g| g.name == "xcl_xc");
         let uses_spin = split_tid.is_some() && (has_xc || !self.m.spin_regions.is_empty());
         let multi = split_tid.is_some() && total > 64 && (has_xs || lds.is_some());
-        if self.m.globals.iter().any(|g| !g.constant && g.name != "xcl_lds"
+        // The early-exit-safe barrier of several hardware waves (`Lw::safe_barrier_sync`) polls
+        // groupshared words: its live-wave count and arrival state are saved and restored at
+        // each cut like the LDS. Its group syncs are in `Block(0)`. Pieces run in the order of
+        // the program's flow and keep a loop whole, so a wave polling in a piece waits only
+        // for waves that arrive at that barrier in that piece or have already arrived.
+        let bar = self.m.globals.iter().position(|g| g.name == "xcl_bar");
+        if self.m.globals.iter().any(|g| !g.constant && g.name != "xcl_lds" && g.name != "xcl_bar"
             && !(split_tid.is_some() && matches!(g.name.as_str(), "xcl_xw" | "xcl_xs" | "xcl_wt" | "xcl_xc")))
         {
             return None;
@@ -170,12 +176,19 @@ impl Shader {
             for &i in block {
                 if b == 0 && prefix.contains(&i) { continue; }
                 match &self.m.insts[i as usize].op {
+                    Op::Load(p, _) | Op::Store(p, _, _) | Op::AtomicRmw(_, p, _) | Op::CmpXchg(p, _, _)
+                        if bar.is_some() && root_is(*p, "xcl_bar") => {}
                     Op::Store(p, _, _) if lds.is_some() && root_is(*p, "xcl_lds") => {}
                     Op::Load(p, _) | Op::AtomicRmw(_, p, _) | Op::CmpXchg(p, _, _) if lds.is_some() && root_is(*p, "xcl_lds") => {
                         if !spins.contains(&Block(b as u32)) { reads.insert(Block(b as u32)); }
                     }
                     Op::Call(f, args) if lds.is_some() && self.m.funcs[*f as usize].name == "dx.op.barrier"
                         && self.m.const_u64(args[1]) == Some(crate::gpu::dxil::ops::barrier::GROUP_SYNC as u64) => {}
+                    // the safe barrier's fences, and the group syncs of its set-up
+                    Op::Call(f, args) if bar.is_some() && (uses_spin || !has_xs)
+                        && self.m.funcs[*f as usize].name == "dx.op.barrier"
+                        && matches!(self.m.const_u64(args[1]), Some(m) if m == crate::gpu::dxil::ops::barrier::TGSM_FENCE as u64
+                            || (b == 0 && m == crate::gpu::dxil::ops::barrier::GROUP_SYNC as u64)) => {}
                     Op::AtomicRmw(super::RmwOp::Add, p, _) | Op::CmpXchg(p, _, _) if uses_spin && root_is(*p, "xcl_xc") => {}
                     Op::Load(p, _) | Op::Store(p, _, _) if uses_spin && root_is(*p, "xcl_xs") => {}
                     Op::Call(f, args) if uses_spin && spins.contains(&Block(b as u32))
@@ -234,7 +247,7 @@ impl Shader {
                 stride = stride.checked_add(u32::try_from(n).ok()?.div_ceil(total))?;
             }
         }
-        if let Some(g) = lds {
+        for g in [lds, bar].into_iter().flatten() {
             let TypeDef::Array(n, _) = self.m.types[self.m.globals[g].ty.0 as usize] else { return None };
             shared.push((Value::Global(g as u32), u32::try_from(n).ok()?, stride));
             stride = stride.checked_add(u32::try_from(n).ok()?.div_ceil(total))?;
@@ -600,7 +613,7 @@ impl Module {
     fn indexed(&self, v: Value) -> Option<Value> {
         let op = &self.insts[inst(v)?].op;
         if let Op::Gep(Value::Global(g), indices) = op {
-            if matches!(self.globals[*g as usize].name.as_str(), "xcl_xs" | "xcl_xc" | "xcl_lds") && indices.len() == 2 && self.const_u64(indices[0]) == Some(0) {
+            if matches!(self.globals[*g as usize].name.as_str(), "xcl_xs" | "xcl_xc" | "xcl_lds" | "xcl_bar") && indices.len() == 2 && self.const_u64(indices[0]) == Some(0) {
                 return Some(indices[1]);
             }
         }
@@ -2012,6 +2025,130 @@ mod tests {
 
     #[test]
     fn dispatch_chain_split_lds_wave64_8x4x2() { lds_chain([8, 4, 2], true); }
+
+    /// Four hardware waves (two split console wave64s, no LDS) meet at early-exit-safe barriers
+    /// (`Lw::safe_barrier_sync`) between loops whose trips differ by wave and branches taken by
+    /// one console wave, so the plan cuts where the waves do not pass together. The barrier's
+    /// words cross the cuts: between the last two barriers they count the four waves, after the
+    /// last they hold its generation, and every result is the whole program's.
+    #[test]
+    fn dispatch_chain_safe_barrier_crosses_cuts() {
+        if !runner::wave32_supported().unwrap_or(false) {
+            runner::skip_test("no wave32 GPU");
+            return;
+        }
+        let geometry = [128, 1, 1];
+        let barrier = crate::gpu::rdna2::encode("S_BARRIER", "ENC_SOPP", &[], None).unwrap();
+        let barrier = crate::gpu::rdna2::decode(&barrier, 0).unwrap();
+        let cs = CsInterface { threads: geometry, ..Default::default() };
+        let options = KernelOptions { wave64: true, split: true, mem_windows: 1, sampler_base: 0 };
+        let mut lw = Lw::new(std::slice::from_ref(&barrier), &Default::default(), options, &Entry::Compute(cs));
+        assert!(lw.lds.is_none() && lw.s.m.globals.iter().any(|g| g.name == "xcl_bar"));
+        let (tid, _) = lw.setup_lanes_compute(geometry, false);
+        lw.safe_barrier_init();
+        let (bar, at) = lw.safe_bar.unwrap();
+        let mem = lw.mems[0];
+        let group = lw.s.group_id(0);
+        let count = lw.c(128);
+        let base = lw.mul(group, count);
+        let index = lw.add(base, tid);
+        let offset = lw.shlc(index, 2);
+        let x = lw.s.raw_load(mem, offset, 1)[0];
+        let wave = lw.lshrc(tid, 5);
+        let trips = lw.andc(wave, 3);
+        let trips = lw.addc(trips, 1);
+        let mut v = x;
+        // (the barrier reads a translator variable: its blocks are the translator's, `Lw::block`)
+        fn wave_loops(lw: &mut Lw, rounds: std::ops::RangeInclusive<u32>, mut v: Value, x: Value, trips: Value) -> Value {
+            let i32 = lw.s.m.i32();
+            for round in rounds {
+                let zero = lw.c(0);
+                let pred = lw.cur();
+                let (body, exit) = (lw.block(Some(2)), lw.block(Some(1)));
+                lw.br(body);
+                lw.s.m.set_block(body);
+                let counter = lw.s.m.phi(i32);
+                let acc = lw.s.m.phi(i32);
+                lw.s.m.add_incoming(counter, zero, pred);
+                lw.s.m.add_incoming(acc, v, pred);
+                let next = lw.addc(counter, 1);
+                v = lw.add(acc, x);
+                v = lw.addc(v, round);
+                lw.s.m.add_incoming(counter, next, body);
+                lw.s.m.add_incoming(acc, v, body);
+                let again = lw.cmp(Pred::ULt, next, trips);
+                lw.cond_br(again, body, exit);
+                lw.s.m.set_block(exit);
+            }
+            v
+        }
+        for (k, rounds) in [1..=6, 7..=12, 13..=18].into_iter().enumerate() {
+            v = wave_loops(&mut lw, rounds, v, x, trips);
+            let second = lw.andc(tid, 64);
+            let second = lw.nz(second);
+            let (yes, no, join) = (lw.block(Some(1)), lw.block(Some(1)), lw.block(Some(2)));
+            lw.cond_br(second, yes, no);
+            lw.s.m.set_block(yes);
+            let vy = wave_loops(&mut lw, 40..=43, v, x, trips);
+            let ye = lw.cur();
+            lw.br(join);
+            lw.s.m.set_block(no);
+            let vn = wave_loops(&mut lw, 50..=51, v, x, trips);
+            let ne = lw.cur();
+            lw.br(join);
+            lw.s.m.set_block(join);
+            let i32 = lw.s.m.i32();
+            v = lw.s.m.phi(i32);
+            lw.s.m.add_incoming(v, vy, ye);
+            lw.s.m.add_incoming(v, vn, ne);
+            if k == 2 {
+                let alive = lw.c(at);
+                let alive = lw.s.gs_ptr(bar, alive);
+                let alive = lw.s.m.load(alive, 4);
+                let seven = lw.c(7);
+                let alive = lw.mul(alive, seven);
+                v = lw.add(v, alive);
+            }
+            lw.safe_barrier_sync();
+        }
+        let state = lw.c(at + 1);
+        let state = lw.s.gs_ptr(bar, state);
+        let state = lw.s.m.load(state, 4);
+        v = lw.add(v, state);
+        lw.s.raw_store(mem, offset, &[v]);
+        lw.safe_barrier_exit();
+        lw.s.m.ret();
+        lw.s.m.optimize();
+
+        let limit = (40..=240).step_by(8).find(|&limit| {
+            lw.s.m.dispatch_plan(limit, None).is_some_and(|plan| plan.blocks.len() >= 3 && !uniform_cuts(&plan, &lw.s.m))
+        }).expect("cuts the waves do not pass together");
+        let chain = lw.s.split_compute(geometry, Some(tid), limit).expect("split the safe-barrier program");
+        assert!(chain.pieces.len() >= 3, "{} pieces", chain.pieces.len());
+        let whole = lw.s.finish_optimized(geometry, Some(32)).unwrap();
+        crate::gpu::dxil::validate::validate(&whole).expect("valid unsplit fixture");
+        let groups = 3;
+        let words = (128 * groups) as usize;
+        let input: Vec<u32> = (0..words + 16).map(|i| if i < words { (i as u32).wrapping_mul(2654435761) >> 8 } else { 0xdeadbeef }).collect();
+        let mut expected = input.clone();
+        for (i, e) in expected.iter_mut().enumerate().take(words) {
+            let t = (i % 128) as u32;
+            let (x, trips) = (input[i], (t >> 5 & 3) + 1);
+            let loops = |rounds: std::ops::RangeInclusive<u32>| rounds.map(|r| trips.wrapping_mul(x.wrapping_add(r))).fold(0u32, u32::wrapping_add);
+            let branch = || if t & 64 != 0 { loops(40..=43) } else { loops(50..=51) };
+            let mut v = x;
+            for rounds in [1..=6, 7..=12, 13..=18] {
+                v = v.wrapping_add(loops(rounds)).wrapping_add(branch());
+            }
+            // four waves alive, and three barriers passed with none waiting
+            *e = v.wrapping_add(4 * 7).wrapping_add(3 << 12);
+        }
+        let reference = runner::dispatch(&whole, [groups, 1, 1], &[], &input).unwrap();
+        assert_eq!(reference, expected, "whole program");
+        let result = runner::dispatch_split(&chain, [groups, 1, 1], &input).unwrap();
+        assert_eq!(result, expected, "split program");
+        println!("CHAIN_SAFE_BARRIER limit={limit} pieces={} scratch_dwords_per_group={} checked_words={words} guards=16", chain.pieces.len(), chain.dwords_per_group);
+    }
 
     #[test]
     fn dispatch_chain_split_refuses_two_wave32s() {
