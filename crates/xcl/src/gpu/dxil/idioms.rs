@@ -33,6 +33,11 @@ thread_local! {
     pub(super) static IDIOMS_IN_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
+/// SOPK instructions that read and write what their operands say, no more.
+pub(super) fn plain_sopk(name: &str) -> bool {
+    enabled() && (matches!(name, "S_MOVK_I32" | "S_CMOVK_I32" | "S_ADDK_I32" | "S_MULK_I32" | "S_VERSION") || name.starts_with("S_CMPK_") || name.starts_with("S_WAITCNT_"))
+}
+
 struct Vote {
     branch: usize,
     join: u64,
@@ -487,6 +492,31 @@ mod tests {
             }
             assert_eq!(mem[..threads as usize], mem_off[..threads as usize], "{threads} threads");
         }
+    }
+
+    #[test]
+    fn a_scalar_constant_asks_for_no_mask_whole() {
+        let sopk = |n: &str, dst: u64| ins(n, "ENC_SOPK", &[("SDST", dst), ("SIMM16", 7)]);
+        let select = ins("V_CNDMASK_B32", "ENC_VOP3", &[("VDST", 1), ("SRC0", 128), ("SRC1", 129), ("SRC2", 106)]);
+        let around = |k: Vec<u8>| [cmp("V_CMP_GT_U32", 8), k, select.clone()];
+        for (n, dst) in [("S_MOVK_I32", 8), ("S_ADDK_I32", 8), ("S_MULK_I32", 8), ("S_CMOVK_I32", 8), ("S_CMPK_EQ_I32", 8)] {
+            assert!(!exchanged(true, &around(sopk(n, dst))), "{n}");
+            assert!(exchanged(false, &around(sopk(n, dst))), "{n}");
+        }
+        assert!(exchanged(true, &around(sopk("S_ADDK_I32", 106))), "the mask as a number");
+        assert!(exchanged(true, &around(sopk("S_CMPK_EQ_I32", 107))));
+        assert!(exchanged(true, &around(sopk("S_MOVK_I32", 107))), "half of the pair replaced");
+        assert!(exchanged(true, &around(ins("S_GETREG_B32", "ENC_SOPK", &[("SDST", 8), ("SIMM16", 1)]))));
+    }
+
+    #[test]
+    fn a_vote_over_a_wait_stays_in_each_half() {
+        let wait = ins("S_WAITCNT_VSCNT", "ENC_SOPK", &[("SDST", 125), ("SIMM16", 0)]);
+        let mut p = vote_over(cmp("V_CMP_GT_U32", 8), &[vmov(4, 170), wait]);
+        p.push(restore());
+        p.push(first_lane(10));
+        assert!(!exchanged(true, &p));
+        assert!(exchanged(false, &p));
     }
 
     #[test]
