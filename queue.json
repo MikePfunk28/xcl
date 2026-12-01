@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "repo": "MikePfunk28/xcl",
+  "generated_at": "2026-12-01T10:14:49Z",
+  "counts": {
+    "total_open_scanned": 0,
+    "gate_passing_candidates": 0,
+    "needing_tests": 0,
+    "ready_to_merge": 0,
+    "llm_cached": 0,
+    "llm_calls_this_run": 0
+  },
+  "items": [],
+  "ready_to_merge": []
+}
