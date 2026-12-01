@@ -706,7 +706,15 @@ unsafe fn emulate_console_only(ctx: &mut windows_sys::Win32::System::Diagnostics
         return 0;
     }
     let n = code_bytes_at(rip, 16);
-    let code = std::slice::from_raw_parts(rip as *const u8, n);
+    // A copy, taken while no rewrite is under way: `patch_sse4a` writes a site in steps, and bytes
+    // read across them are no instruction (an EXTRQ whose length byte was already the jump's last
+    // displacement byte was emulated with that length).
+    let mut copy = [0u8; 16];
+    {
+        let _serial = CODE_REWRITE.lock().unwrap_or_else(|e| e.into_inner());
+        std::ptr::copy_nonoverlapping(rip as *const u8, copy.as_mut_ptr(), n);
+    }
+    let code = &copy[..n];
     let Some((what, len)) = crate::insn::decode(code) else {
         if rewritten_wait(rip, code) {
             return -1;
