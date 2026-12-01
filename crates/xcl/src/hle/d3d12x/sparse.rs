@@ -8193,7 +8193,14 @@ unsafe fn before_execute_locked(
             if let Some(s) = g.as_mut().filter(|s| s.fence.as_raw() == fence.as_raw() && s.waited.get(&q) == Some(&value)) {
                 rollback_queue_wait(&mut s.waited, q, value, previous);
             }
+            drop(g);
             note_transfer_metrics(look.as_deref_mut(), metric_runs.as_ref());
+            // A queue of another device cannot wait for this device's fence (E_INVALIDARG), and
+            // none of these uploads are its to wait for: its submission goes on. Seen with two
+            // adapters in one process (a device on the default adapter, the state on the selected one).
+            if of_another_device(queue, &fence) {
+                return PreparationOutcome::Ready;
+            }
             return PreparationOutcome::RetryRequired;
         }
         super::list_x::note_internal_wait(q, "sparse uploads and tile mappings", &fence, value);
@@ -8305,6 +8312,12 @@ unsafe fn place_buffer_in(
 static FORGOTTEN: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 
 /// `STATE`, with the buffers released while it was held let go first.
+/// Whether `queue` and `fence` were made by different devices.
+unsafe fn of_another_device(queue: &ID3D12CommandQueue, fence: &ID3D12Fence) -> bool {
+    let (mut of_queue, mut of_fence): (Option<ID3D12Device>, Option<ID3D12Device>) = (None, None);
+    queue.GetDevice(&mut of_queue).is_ok() && fence.GetDevice(&mut of_fence).is_ok() && of_queue.map(|d| d.as_raw()) != of_fence.map(|d| d.as_raw())
+}
+
 fn lock_state() -> std::sync::MutexGuard<'static, Option<State>> {
     lock_state_in(&STATE, &FORGOTTEN)
 }
