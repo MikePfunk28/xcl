@@ -1668,6 +1668,42 @@ fn start_look_ahead() {
     });
 }
 
+/// The piece a look goes on with after `end`, where the run before it ended on a written page:
+/// up to the end of the 2 MiB block `end` is in, of the range it is in, and to `limit` (where the
+/// next run begins). None: no watched memory there.
+fn piece_after(ranges: &[(usize, usize)], end: usize, limit: usize) -> Option<usize> {
+    let j = ranges.partition_point(|&(base, size)| base + size <= end);
+    let &(base, size) = ranges.get(j)?;
+    let stop = ((end & !(HOT_BLOCK - 1)) + HOT_BLOCK).min(base + size).min(limit);
+    (base <= end && end < stop).then(|| stop - end)
+}
+
+/// The written pages of `runs` (`hot_runs`). A run whose last page was written goes on into the
+/// memory after it, a block at a time, while the last page of each is written too: writes that
+/// run on from a hot block into blocks nothing made hot (a stream into memory left alone for
+/// longer than `hot_for`) are in the same look, where the walk may not have reached them between
+/// the write and the submit (#3382). A write that begins in a cold block still waits for the walk.
+unsafe fn take_runs(
+    runs: &[(usize, usize)],
+    ranges: &[(usize, usize)],
+    buf: &mut [*mut c_void],
+    dirty: &mut Vec<usize>,
+    page: &mut u32,
+    mut measurement: Option<&mut WatchMeasurement>,
+) {
+    for (i, &(base, size)) in runs.iter().enumerate() {
+        let limit = runs.get(i + 1).map_or(usize::MAX, |next| next.0);
+        let (mut from, mut end) = (dirty.len(), base + size);
+        take_written(base, size, buf, dirty, page, measurement.as_deref_mut());
+        while dirty.len() > from && dirty[dirty.len() - 1] + *page as usize == end {
+            let Some(len) = piece_after(ranges, end, limit) else { break };
+            from = dirty.len();
+            take_written(end, len, buf, dirty, page, measurement.as_deref_mut());
+            end += len;
+        }
+    }
+}
+
 /// The written pages of the hot blocks inside `ranges` (see `hot_looks`).
 unsafe fn take_hot(
     ranges: &Arc<Vec<(usize, usize)>>,
@@ -1681,9 +1717,7 @@ unsafe fn take_hot(
     let (runs, hot_now) = hot_runs(ranges, now);
     let first = dirty.len();
     LOOKING.store(true, Ordering::Release);
-    for &(base, size) in &runs {
-        take_written(base, size, buf, dirty, page, measurement.as_deref_mut());
-    }
+    take_runs(&runs, ranges, buf, dirty, page, measurement.as_deref_mut());
     LOOKING.store(false, Ordering::Release);
     keep_hot(&dirty[first..], now);
     let n = HOT_STATS[0].fetch_add(1, Ordering::Relaxed) + 1;
@@ -5183,6 +5217,54 @@ pub(super) mod tests {
         assert!(!closed_before_last_look_in(&[list], began, 20, 20, began + 1), "WALK_FOUND > LOOK_BEGAN must run look");
         assert!(should_look(closed_before_last_look_in(&[list], began, 20, 20, began), true, false));
         forget_list_closed(list as usize);
+    }
+
+    /// A hot run whose last page was written is followed into the blocks after it while their
+    /// last pages are written too (a stream of writes out of a hot block, #3382); a write that
+    /// begins in a cold block is left for the walk, and a following run is not taken twice.
+    #[test]
+    fn a_run_that_ends_on_a_written_page_goes_on_into_the_next_blocks() {
+        use windows_sys::Win32::System::Memory::{VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE};
+        const MEM_WRITE_WATCH: u32 = 0x20_0000;
+        const PAGE: usize = 0x1000;
+        unsafe {
+            let size = 5 * HOT_BLOCK;
+            let base = VirtualAlloc(std::ptr::null(), size, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) as usize;
+            assert_ne!(base, 0);
+            let ranges = [(base, size)];
+            // four whole blocks inside the allocation
+            let b = |k: usize| ((base + HOT_BLOCK - 1) & !(HOT_BLOCK - 1)) + k * HOT_BLOCK;
+            let write = |at: usize| (at as *mut u8).write_volatile(1);
+            let mut buf = vec![std::ptr::null_mut::<c_void>(); 64];
+            let take = |runs: &[(usize, usize)], buf: &mut [*mut c_void]| {
+                let (mut dirty, mut page) = (Vec::new(), 0u32);
+                take_runs(runs, &ranges, buf, &mut dirty, &mut page, None);
+                dirty
+            };
+
+            // block 0 is hot; the writes run from its last page through block 1 into block 2
+            let stream = [b(1) - PAGE, b(1), b(2) - PAGE, b(2), b(2) + PAGE];
+            stream.iter().for_each(|&at| write(at));
+            assert_eq!(take(&[(b(0), HOT_BLOCK)], &mut buf), stream, "followed while each block's last page is written");
+            assert!(take(&[(b(0), 4 * HOT_BLOCK)], &mut buf).is_empty(), "and taken once");
+
+            // a write that begins in a cold block: not this look's
+            write(b(1) + PAGE);
+            assert!(take(&[(b(0), HOT_BLOCK)], &mut buf).is_empty());
+            assert_eq!(take(&[(b(1), HOT_BLOCK)], &mut buf), [b(1) + PAGE], "it stays reported");
+
+            // the next run begins where this one ends: its pages are its own
+            [b(1) - PAGE, b(1), b(2) - PAGE, b(2)].iter().for_each(|&at| write(at));
+            assert_eq!(take(&[(b(0), HOT_BLOCK), (b(1), HOT_BLOCK)], &mut buf), [b(1) - PAGE, b(1), b(2) - PAGE, b(2)]);
+
+            // the end of the watched memory ends it
+            write(b(4) - PAGE);
+            assert_eq!(take(&[(b(3), HOT_BLOCK)], &mut buf), [b(4) - PAGE]);
+            assert_eq!(piece_after(&ranges, base + size, usize::MAX), None);
+            assert_eq!(piece_after(&ranges, b(1), usize::MAX), Some(HOT_BLOCK));
+            assert_eq!(piece_after(&ranges, b(1), b(1) + PAGE), Some(PAGE));
+            VirtualFree(base as *mut c_void, 0, MEM_RELEASE);
+        }
     }
 
     /// Pages found ahead of a submit are kept until one takes them, are not reported again, and a
