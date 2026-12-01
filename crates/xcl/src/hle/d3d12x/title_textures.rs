@@ -2063,7 +2063,9 @@ unsafe fn refresh_parts(queue: *mut c_void, look: bool, mut sample: Option<&mut 
         if outcome != super::sparse::PreparationOutcome::Ready {
             return outcome;
         }
-        super::vram::before_execute(q);
+        if !super::vram::before_execute(q) {
+            return super::sparse::PreparationOutcome::MappingUnmarked;
+        }
     }
     // a write where a page the queue's page mappings show is kept is a write to the GPU-view pages
     // that show it: the textures read through their pages find it by their own range (sparse had
@@ -2660,7 +2662,9 @@ unsafe fn submit_on(dev: &ID3D12Device, queue: &ID3D12CommandQueue, items: &[tex
     // another thread after `refresh_once`'s wait, or its levels mapped just now by
     // `map_levels_with_texels`): a copy into a tile still unmapped is a copy-engine page fault
     // on NVIDIA (`DmaPageFaultWrite`).
-    super::vram::before_execute(queue);
+    if !super::vram::before_execute(queue) {
+        return Err("a texture page mapping has no Signal of the mapping queue yet".into());
+    }
     let key = queue.as_raw() as usize;
     let state = queue_upload_state(key);
     let mut slot = state.lock().unwrap();
@@ -3065,7 +3069,9 @@ pub unsafe fn probe_gpu_content(res: usize) {
     dev.GetCopyableFootprints(&rd, 0, levels as u32, 0, Some(fps.as_mut_ptr()), Some(rows.as_mut_ptr()), Some(row_bytes.as_mut_ptr()), Some(&mut total));
     let result = own_work(|| -> Result<Vec<Vec<u8>>, String> {
         let queue = upload_queue(dev, device)?;
-        super::vram::before_execute(&queue);
+        if !super::vram::before_execute(&queue) {
+            return Err("a texture page mapping has no Signal of the mapping queue yet".into());
+        }
         let alloc: ID3D12CommandAllocator = dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).map_err(|e| e.to_string())?;
         let list: ID3D12GraphicsCommandList = dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).map_err(|e| e.to_string())?;
         let mut rb: Option<ID3D12Resource> = None;
