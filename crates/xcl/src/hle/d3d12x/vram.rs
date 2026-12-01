@@ -1837,12 +1837,8 @@ fn record_before_execute_timing(measured: BeforeExecuteTiming) {
     });
 }
 
-fn reserve_page_wait(waited: &mut HashMap<usize, u64>, queue: usize, value: u64) -> bool {
-    if value == 0 || waited.get(&queue).copied().unwrap_or(0) >= value {
-        return false;
-    }
-    waited.insert(queue, value);
-    true
+fn needs_page_wait(waited: &HashMap<usize, u64>, queue: usize, value: u64) -> bool {
+    value > waited.get(&queue).copied().unwrap_or(0)
 }
 
 impl Pages {
@@ -2789,8 +2785,7 @@ unsafe fn retire_heaps_and_sweep(dev: &ID3D12Device, dev_key: usize, newly_recla
 /// per second per device) retire completely empty 64 MiB VRAM pool heaps and idle arenas behind
 /// per-queue GPU fence signals across all live queues on the device.
 ///
-/// false: a tile mapping is queued that no Signal of the mapping queue covers (its own failed, and
-/// so did one queued now): the work must not go (`PreparationOutcome::MappingUnmarked`).
+/// False if a covering Signal or the consumer queue’s Wait could not be queued.
 pub(super) unsafe fn before_execute(queue: &ID3D12CommandQueue) -> bool {
     let measure = before_execute_timing_active();
     let mut measured = BeforeExecuteTiming { calls: measure as usize, ..Default::default() };
@@ -2846,7 +2841,7 @@ pub(super) unsafe fn before_execute(queue: &ID3D12CommandQueue) -> bool {
             });
             match pages.mark() {
                 Some(value) => {
-                    if reserve_page_wait(&mut pages.waited, queue_key, value) {
+                    if needs_page_wait(&pages.waited, queue_key, value) {
                         wait = Some((pages.fence.clone(), value));
                     }
                 }
@@ -2868,10 +2863,32 @@ pub(super) unsafe fn before_execute(queue: &ID3D12CommandQueue) -> bool {
         measured.reclaim_passes = do_reclaim as usize;
     }
     let queue_wait_started = measure.then(std::time::Instant::now);
-    if let Some((fence, value)) = wait {
-        let _ = super::real::native_queue_wait(queue, &fence, value);
-        super::list_x::note_internal_wait(queue_key, "texture page mappings", &fence, value);
-    }
+    let wait_failed = wait.is_some_and(|(fence, value)| {
+        super::queue_submit::with(queue_key, || {
+            // Serialize publication with the native Wait. A racing submit may have waited
+            // while this one was acquiring the queue lease.
+            let already_waited = PAGES.lock().unwrap().get(&dev_key).and_then(Option::as_ref)
+                .is_some_and(|pages| pages.fence.as_raw() == fence.as_raw()
+                    && !needs_page_wait(&pages.waited, queue_key, value));
+            if already_waited {
+                return false;
+            }
+            #[cfg(test)]
+            if FAIL_MAPPING_WAIT.with(|fail| fail.replace(false)) {
+                return true;
+            }
+            if super::real::native_queue_wait(queue, &fence, value).is_err() {
+                return true;
+            }
+            if let Some(Some(pages)) = PAGES.lock().unwrap().get_mut(&dev_key) {
+                if pages.fence.as_raw() == fence.as_raw() {
+                    pages.waited.insert(queue_key, value);
+                }
+            }
+            super::list_x::note_internal_wait(queue_key, "texture page mappings", &fence, value);
+            false
+        })
+    });
     if let Some(started) = queue_wait_started {
         measured.queue_wait = started.elapsed();
     }
@@ -2891,7 +2908,7 @@ pub(super) unsafe fn before_execute(queue: &ID3D12CommandQueue) -> bool {
     if measure {
         record_before_execute_timing(measured);
     }
-    !unmarked
+    !unmarked && !wait_failed
 }
 
 #[cfg(test)]
@@ -2910,6 +2927,7 @@ pub(super) unsafe fn note_mapping_for_test(dev: &ID3D12Device) -> Option<u64> {
 #[cfg(test)]
 thread_local! {
     /// `signal_now` fails this many times on this thread (tests of a failed Signal)
+    static FAIL_MAPPING_WAIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static FAIL_SIGNALS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
@@ -4125,15 +4143,15 @@ mod tests {
 
     #[test]
     fn title_queue_mapping_wait_reservation_is_monotonic_and_per_queue() {
-        let mut waited = HashMap::new();
-        assert!(!reserve_page_wait(&mut waited, 1, 0));
-        assert!(reserve_page_wait(&mut waited, 1, 4));
-        assert!(!reserve_page_wait(&mut waited, 1, 4));
-        assert!(!reserve_page_wait(&mut waited, 1, 3));
-        assert!(reserve_page_wait(&mut waited, 2, 3));
-        assert!(reserve_page_wait(&mut waited, 1, 5));
-        assert_eq!(waited, HashMap::from([(1, 5), (2, 3)]));
+        let waited = HashMap::from([(1, 4), (2, 3)]);
+        assert!(!needs_page_wait(&waited, 3, 0));
+        assert!(needs_page_wait(&waited, 3, 4));
+        assert!(!needs_page_wait(&waited, 1, 4));
+        assert!(!needs_page_wait(&waited, 1, 3));
+        assert!(needs_page_wait(&waited, 2, 4));
+        assert!(needs_page_wait(&waited, 1, 5));
     }
+
     use std::time::{Duration, Instant};
 
     const MIB: usize = 1 << 20;
@@ -5860,9 +5878,16 @@ mod tests {
             let (used, extra) = gate.checked(bound).expect("bound");
             with(&mut |p| assert!(p.unmarked && p.value == n, "the bind has no mark of its own"));
 
-            // the title's next work: a Signal N+1 is queued now and the work waits for it
-            assert!(gate.checked(before_execute(&title)), "a later Signal could be queued");
-            with(&mut |p| assert!(!p.unmarked && p.value == n + 1));
+            // The replacement Signal succeeds, but a failed consumer Wait must not be cached.
+            FAIL_MAPPING_WAIT.with(|fail| fail.set(true));
+            assert!(!gate.checked(before_execute(&title)), "a failed Wait must refuse submission");
+            with(&mut |p| {
+                assert!(!p.unmarked && p.value == n + 1);
+                assert_eq!(p.waited.get(&(title.as_raw() as usize)), Some(&n));
+            });
+
+            // The next submission retries the Wait for N+1.
+            assert!(gate.checked(before_execute(&title)), "the Wait can be queued on retry");
             gate.checked(super::super::real::native_queue_signal(&title, &title_fence, 1)).unwrap();
             assert!(!gate.checked(reached(&title_fence, 1, 100)), "the title's work waits for N+1");
             gate.open();
