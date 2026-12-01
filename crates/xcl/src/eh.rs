@@ -847,7 +847,9 @@ unsafe fn emulate_console_only(ctx: &mut windows_sys::Win32::System::Diagnostics
                 ctx.R8, ctx.R9, ctx.R10, ctx.R11, ctx.R12, ctx.R13, ctx.R14, ctx.R15,
             ];
             let at = crate::insn::address(&mem, &regs, ctx.Rip + len as u64) as usize;
-            if !crate::gpu::shader::readable(at, bytes as usize) {
+            // (writable, as CLZERO asks: a store into memory that can only be read would fault
+            // here, in the handler, and not at the title's instruction)
+            if !is_writable(at, bytes as usize) {
                 return 0; // the real store faults there too
             }
             let v = ctx.Anonymous.FltSave.XmmRegisters[src as usize & 15].Low;
