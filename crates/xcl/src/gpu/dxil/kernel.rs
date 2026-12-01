@@ -86,6 +86,8 @@ pub struct Kernel {
     pub dxil: Vec<u8>,
     pub static_samplers: Vec<([u32; 4], bool)>,
     pub dispatch_chain: Option<std::sync::Arc<DispatchChain>>,
+    /// places where the halves of a split wave64 program meet
+    pub exchange_sites: u32,
 }
 
 pub use super::module::split::DispatchChain;
@@ -103,9 +105,14 @@ pub fn compact_mode() -> Option<bool> {
     }
 }
 
-/// Non-default `XCL_DIRECT_COMPACT_NEST` cache tag for the translated cache identity.
+/// Non-default `XCL_DIRECT_COMPACT_NEST` and `XCL_WAVE64_IDIOMS=0` cache tag for the translated cache identity.
 pub fn compact_nest_tag() -> Option<String> {
-    super::compact::nest_mode().cache_tag()
+    let tags = [
+        super::compact::nest_mode().cache_tag(),
+        (!super::idioms::enabled()).then(|| "xcl-wave64-idioms-0".to_string()),
+    ];
+    let tags: Vec<String> = tags.into_iter().flatten().collect();
+    (!tags.is_empty()).then(|| tags.join("-"))
 }
 
 /// `translate_full` in the compact form (`compact = true`) or the plain one.
@@ -252,12 +259,16 @@ fn translate_entry_with(
     let code = code.to_vec();
     #[cfg(test)]
     let no_select_fold = super::module::NO_SELECT_FOLD.with(|c| c.get());
+    #[cfg(test)]
+    let idioms = super::idioms::IDIOMS_IN_TEST.with(|c| c.get());
     std::thread::Builder::new()
         .name("xcl-dxil-translate".into())
         .stack_size(256 << 20)
         .spawn(move || {
             #[cfg(test)]
             super::module::NO_SELECT_FOLD.with(|c| c.set(no_select_fold));
+            #[cfg(test)]
+            super::idioms::IDIOMS_IN_TEST.with(|c| c.set(idioms));
             translate_on_this_thread(&code, o, entry, compact, nest, rodata, ps_rt32_mask)
         })
         .map_err(|e| format!("translator thread: {e}"))?
@@ -746,6 +757,7 @@ impl Lw {
             xs: None,
             xw: None,
             xc: None,
+            exchange_sites: 0,
             barrier_waves: None,
             safe_bar: None,
             waves: 1,
@@ -877,7 +889,7 @@ impl Lw {
                 return Err(format!("direct DXIL failed validation: {e}\n--- disassembly ---\n{dis}"));
             }
         }
-        Ok(Kernel { dxil: c, static_samplers: self.static_used.iter().map(|&(w, c, _)| (w, c)).collect(), dispatch_chain })
+        Ok(Kernel { dxil: c, static_samplers: self.static_used.iter().map(|&(w, c, _)| (w, c)).collect(), dispatch_chain, exchange_sites: self.exchange_sites })
     }
 }
 

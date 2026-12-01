@@ -309,6 +309,7 @@ pub struct Lw {
     pub xw: Option<(super::ops::GroupShared, u32)>,
     /// arrival counters of the spin exchange (two per console wave)
     pub xc: Option<(super::ops::GroupShared, u32)>,
+    pub exchange_sites: u32,
     /// hardware waves of a compute or mesh thread group (None: another kind of entry), as the
     /// HLSL emitter's `compute_or_mesh_hw_waves`
     pub barrier_waves: Option<u32>,
