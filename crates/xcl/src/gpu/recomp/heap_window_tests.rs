@@ -87,13 +87,15 @@ RWByteAddressBuffer outb : register(u0);
 [numthreads(64, 1, 1)]
 void main(uint l : SV_GroupThreadID) {
     RWByteAddressBuffer w = ResourceDescriptorHeap[NonUniformResourceIndex(0u)];
-    w.Store(0xFFFF0000u + 4u * l, 0x5A000000u | l);
+    // (the lane's offset is or-ed in, not added: Intel Arc, driver 32.0.101.8976, takes an access
+    // at `x + C` with a constant C of 0xFFFF0000 or more as outside the buffer)
+    w.Store(0xFFFF0000u | (4u * l), 0x5A000000u | l);
     w.Store(4u * l, 0xA5000000u | l);
-    if (l < 56u) w.Store(0xFFFFFF00u + 4u * l, 0x3C000000u | l);
+    if (l < 56u) w.Store(0xFFFFFF00u | (4u * l), 0x3C000000u | l);
     DeviceMemoryBarrier();
-    outb.Store(8u * l, w.Load(0xFFFF0000u + 4u * l));
+    outb.Store(8u * l, w.Load(0xFFFF0000u | (4u * l)));
     outb.Store(8u * l + 4u, w.Load(4u * l));
-    outb.Store(512u + 4u * l, l < 56u ? w.Load(0xFFFFFF00u + 4u * l) : 0u);
+    outb.Store(512u + 4u * l, l < 56u ? w.Load(0xFFFFFF00u | (4u * l)) : 0u);
 }
 "#;
     unsafe {
