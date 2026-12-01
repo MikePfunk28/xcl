@@ -9605,6 +9605,8 @@ void ms(uint3 g : SV_GroupID) { o.Store((v * 16u + g.x) * 4u, rec.Load(g.x * 4u)
                 fb.slots[0].dirty = true;
                 fb.dirty = true;
                 if flush_warm {
+                    // (the window from now: a busy machine takes longer than it to get here)
+                    fb.last_copy = std::time::Instant::now();
                     assert!(fb.schedule_copy(queue.as_raw() as usize).is_none(), "warm window throttles copyback before 250 ms");
                     fb.last_copy = std::time::Instant::now() - std::time::Duration::from_millis(FEEDBACK_WINDOW_MS as u64 + 50);
                 }
