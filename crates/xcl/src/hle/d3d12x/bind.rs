@@ -3163,6 +3163,29 @@ void main(uint tid : SV_DispatchThreadID) {
 }
 "#;
 
+/// Insert `value` for `key` only if `key` is absent, returning the winning entry.
+///
+/// Any losing duplicate is dropped after releasing `cache`'s lock so COM `Release`
+/// never runs under the cache mutex and previously handed-out raw pointers stay alive.
+fn cache_first_entry<K: Eq + std::hash::Hash, V: Clone>(
+    cache: &Mutex<Option<HashMap<K, V>>>,
+    key: K,
+    value: V,
+) -> V {
+    let (winner, discarded) = {
+        let mut guard = cache.lock().unwrap();
+        let map = guard.get_or_insert_with(HashMap::new);
+        if let Some(existing) = map.get(&key) {
+            (existing.clone(), Some(value))
+        } else {
+            map.insert(key, value.clone());
+            (value, None)
+        }
+    };
+    drop(discarded);
+    winner
+}
+
 unsafe fn scale_indirect_pipeline(dev: &ID3D12Device) -> Result<(ID3D12RootSignature, ID3D12PipelineState), String> {
     static CACHE: Mutex<Option<HashMap<usize, (ID3D12RootSignature, ID3D12PipelineState)>>> = Mutex::new(None);
     let key = dev.as_raw() as usize;
@@ -3179,8 +3202,7 @@ unsafe fn scale_indirect_pipeline(dev: &ID3D12Device) -> Result<(ID3D12RootSigna
     let res_pso: Result<ID3D12PipelineState, _> = dev.CreateComputePipelineState(&cdesc);
     std::mem::ManuallyDrop::drop(&mut cdesc.pRootSignature);
     let pso = res_pso.map_err(|e| format!("scale pso create: {e}"))?;
-    CACHE.lock().unwrap().get_or_insert_with(HashMap::new).insert(key, (rs.clone(), pso.clone()));
-    Ok((rs, pso))
+    Ok(cache_first_entry(&CACHE, key, (rs, pso)))
 }
 
 /// `bytes` of this recording's scratch blocks (COMMON between uses): the block and the offset.
@@ -10205,6 +10227,79 @@ void ms(uint3 g : SV_GroupID) { o.Store((v * 16u + g.x) * 4u, rec.Load(g.x * 4u)
             assert_eq!(region_cap, need);
             assert_eq!(TWO_PASS[TP_REFUSED].load(Ordering::Relaxed), refused_before);
             assert_eq!(TWO_PASS[TP_SHRUNK].load(Ordering::Relaxed), shrunk_before);
+        }
+    }
+
+    #[test]
+    fn scale_indirect_cache_first_never_overwrites_existing_entry() {
+        #[derive(Clone)]
+        struct Tracked {
+            id: usize,
+            drops: std::sync::Arc<AtomicUsize>,
+            cache_ptr: usize,
+            dropped_unlocked: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        }
+        impl Drop for Tracked {
+            fn drop(&mut self) {
+                self.drops.fetch_add(1, Ordering::Relaxed);
+                if self.cache_ptr != 0 {
+                    let cache = unsafe { &*(self.cache_ptr as *const Mutex<Option<HashMap<usize, Tracked>>>) };
+                    if cache.try_lock().is_ok() {
+                        self.dropped_unlocked.store(true, Ordering::Relaxed);
+                    }
+                }
+            }
+        }
+
+        let cache: Mutex<Option<HashMap<usize, Tracked>>> = Mutex::new(None);
+        let cache_ptr = &cache as *const _ as usize;
+        let first_drops = std::sync::Arc::new(AtomicUsize::new(0));
+        let second_drops = std::sync::Arc::new(AtomicUsize::new(0));
+        let second_unlocked = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        let first_val = Tracked { id: 1, drops: first_drops.clone(), cache_ptr: 0, dropped_unlocked: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)) };
+        let w1 = cache_first_entry(&cache, 42usize, first_val);
+        assert_eq!(w1.id, 1);
+        drop(w1); // drop caller's clone; cache must keep the first entry alive
+
+        // A racing thread inserts a second value for the same key: must keep entry 1 and
+        // drop entry 2 outside the cache lock.
+        let second_val = Tracked { id: 2, drops: second_drops.clone(), cache_ptr, dropped_unlocked: second_unlocked.clone() };
+        let w2 = cache_first_entry(&cache, 42usize, second_val);
+        assert_eq!(w2.id, 1);
+        assert_eq!(first_drops.load(Ordering::Relaxed), 1, "first entry's cached instance must stay alive");
+        assert_eq!(second_drops.load(Ordering::Relaxed), 1, "losing duplicate must be dropped");
+        assert!(second_unlocked.load(Ordering::Relaxed), "losing duplicate must be dropped outside cache lock");
+        drop(w2);
+        // Cached entry 1 is still owned by `cache` (2 caller clones dropped, 1 still live in map).
+        assert_eq!(first_drops.load(Ordering::Relaxed), 2);
+        assert_eq!(cache.lock().unwrap().as_ref().unwrap().get(&42).unwrap().id, 1);
+    }
+
+    #[test]
+    fn scale_indirect_pipeline_concurrent_calls_return_same_pair() {
+        let _warp_guard = lock_warp_tests();
+        let Ok(dev) = crate::gpu::recomp::runner::device() else {
+            crate::gpu::recomp::runner::skip_test("no SM 6.6 GPU");
+            return;
+        };
+        let n = 4usize;
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(n));
+        let handles: Vec<_> = (0..n)
+            .map(|_| {
+                let d = dev.clone();
+                let b = barrier.clone();
+                std::thread::spawn(move || {
+                    b.wait();
+                    let (rs, pso) = unsafe { scale_indirect_pipeline(&d) }.unwrap();
+                    (rs.as_raw() as usize, pso.as_raw() as usize)
+                })
+            })
+            .collect();
+        let results: Vec<(usize, usize)> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        assert!(results[0].0 != 0 && results[0].1 != 0);
+        for pair in &results[1..] {
+            assert_eq!(*pair, results[0], "every racing caller must receive the same cached (rs, pso)");
         }
     }
 }
