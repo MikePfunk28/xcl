@@ -694,6 +694,105 @@ impl Module {
         self.call(f, &[alive, state])
     }
 
+    /// Copies the body of every helper (`xcl.spin.wait`, `xcl.barrier.arrive`) into its
+    /// callers, so the written module has one function, as DXC writes a shader. Consumers of
+    /// DXIL other than DXC's validator need not take calls to internal functions in a non-library
+    /// shader: vkd3d-proton's dxil-spirv aborts the process on one (a compute PSO under Wine).
+    /// Runs on the finished module, after optimisation and dispatch-chain planning, which count
+    /// on a rendezvous being one indivisible call.
+    pub(super) fn inline_helpers(&mut self) {
+        loop {
+            let site = self.blocks.iter().enumerate().find_map(|(b, list)| {
+                list.iter().position(|&i| matches!(&self.insts[i as usize].op,
+                    Op::Call(f, _) if self.funcs[*f as usize].helper_body.is_some())).map(|k| (b, k))
+            });
+            let Some((b, k)) = site else { break };
+            self.inline_call(b, k);
+        }
+        for f in &mut self.funcs {
+            f.helper_body = None;
+        }
+    }
+
+    /// Inlines the helper call at `self.blocks[b][k]`: the block is cut there, the helper's
+    /// blocks follow it, and the rest of the block goes on after the helper's last block.
+    fn inline_call(&mut self, b: usize, k: usize) {
+        let call = self.blocks[b][k];
+        let Op::Call(f, args) = self.insts[call as usize].op.clone() else { unreachable!() };
+        let body = (**self.funcs[f as usize].helper_body.as_ref().unwrap()).clone();
+        let base = self.blocks.len() as u32;
+        let tail = Block(base + body.blocks as u32);
+        for _ in 0..=body.blocks {
+            self.new_block();
+        }
+        // the helper's numbering (arguments, then non-void instructions in order) -> values here
+        let mut local: Vec<Value> = args.clone();
+        let first = self.insts.len() as u32;
+        for (n, inst) in body.instructions.iter().enumerate() {
+            if !self.is_void(inst.ty) {
+                local.push(Value::Inst(first + n as u32));
+            }
+        }
+        let map = |v: Value| match v {
+            Value::Inst(i) => local[i as usize],
+            v => v,
+        };
+        let block = |t: Block| Block(base + t.0);
+        let mut cur = base;
+        for inst in &body.instructions {
+            let mut op = inst.op.clone();
+            op.map_operands(map);
+            match &mut op {
+                Op::Br(t) => *t = block(*t),
+                Op::CondBr(_, t, e) => {
+                    *t = block(*t);
+                    *e = block(*e);
+                }
+                Op::Switch(_, d, cases) => {
+                    *d = block(*d);
+                    cases.iter_mut().for_each(|c| c.1 = block(c.1));
+                }
+                Op::Phi(inc) => inc.iter_mut().for_each(|p| p.1 = block(p.1)),
+                _ => {}
+            }
+            let terminates = matches!(op, Op::Br(_) | Op::CondBr(..) | Op::Switch(..) | Op::Ret | Op::Unreachable);
+            let id = self.insts.len() as u32;
+            self.insts.push(InstDef { op, ty: inst.ty });
+            self.def_block.push(Block(cur));
+            self.blocks[cur as usize].push(id);
+            if terminates {
+                cur += 1;
+            }
+        }
+        // the helper's last block returns its result: here it goes on in `tail`
+        debug_assert_eq!(cur, base + body.blocks as u32 - 1);
+        let id = self.insts.len() as u32;
+        let void = self.void();
+        self.insts.push(InstDef { op: Op::Br(tail), ty: void });
+        self.def_block.push(Block(cur));
+        self.blocks[cur as usize].push(id);
+
+        // the rest of the cut block, with its terminator, moves to `tail`
+        let rest = self.blocks[b].split_off(k + 1);
+        self.blocks[b].pop();
+        for &i in &rest {
+            self.def_block[i as usize] = tail;
+        }
+        self.blocks[tail.0 as usize] = rest;
+        let id = self.insts.len() as u32;
+        self.insts.push(InstDef { op: Op::Br(Block(base)), ty: void });
+        self.def_block.push(Block(b as u32));
+        self.blocks[b].push(id);
+        // phis of the old block's successors now come from `tail`
+        for s in self.successors(tail.0 as usize) {
+            for &i in &self.blocks[s.0 as usize] {
+                let Op::Phi(inc) = &mut self.insts[i as usize].op else { break };
+                inc.iter_mut().filter(|p| p.1 == Block(b as u32)).for_each(|p| p.1 = tail);
+            }
+        }
+        self.replace_uses(&HashMap::from([(Value::Inst(call), map(body.result))]));
+    }
+
     pub fn func_value(&self, f: u32) -> Value {
         Value::Func(f)
     }
@@ -1027,6 +1126,7 @@ impl Module {
         if let Some(e) = self.error() {
             return Err(e);
         }
+        self.inline_helpers();
         let b = self.write_bitcode(triple, datalayout);
         match self.error() {
             Some(e) => Err(e),
