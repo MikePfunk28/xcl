@@ -762,7 +762,7 @@ impl Lw {
             barrier_waves: None,
             safe_bar: None,
             waves: 1,
-            cw: z,
+            spin_bases: None,
             xn: z,
             live_exec: None,
             xslot: 1,

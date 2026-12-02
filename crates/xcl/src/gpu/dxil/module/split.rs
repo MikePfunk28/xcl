@@ -142,7 +142,7 @@ impl Shader {
         if lds.is_some() && split_tid.is_none() && total != 32 { return None; }
         let has_xs = split_tid.is_some() && self.m.globals.iter().any(|g| g.name == "xcl_xs");
         let has_xc = split_tid.is_some() && self.m.globals.iter().any(|g| g.name == "xcl_xc");
-        let uses_spin = split_tid.is_some() && (has_xc || !self.m.spin_regions.is_empty());
+        let uses_spin = split_tid.is_some() && (has_xc || self.m.has_spin_exchange);
         let multi = split_tid.is_some() && total > 64 && (has_xs || lds.is_some());
         // The early-exit-safe barrier of several hardware waves (`Lw::safe_barrier_sync`) polls
         // groupshared words: its live-wave count and arrival state are saved and restored at
@@ -155,7 +155,7 @@ impl Shader {
         {
             return None;
         }
-        if self.m.blocks.iter().map(Vec::len).sum::<usize>() <= limit { return None; }
+        if self.m.blocks.iter().map(|b| self.m.dispatch_block_cost(b)).sum::<usize>() <= limit { return None; }
         let mut prefix = Vec::new();
         if let Some(tid) = split_tid {
             let end = self.m.blocks[0].iter().position(|&i| Value::Inst(i) == tid)?;
@@ -166,7 +166,6 @@ impl Shader {
             self.m.insts[i as usize].op.for_each_operand(|v| { consumed.insert(v); });
         }
         let root_is = |v, name| self.m.global_root(v).is_some_and(|g| self.m.globals[g].name == name);
-        let spins: HashSet<_> = self.m.spin_regions.iter().flatten().copied().collect();
         let mut reads = HashSet::new();
         for (b, block) in self.m.blocks.iter().enumerate() {
             // In a single split console wave each inter-half exchange begins
@@ -178,9 +177,12 @@ impl Shader {
                 match &self.m.insts[i as usize].op {
                     Op::Load(p, _) | Op::Store(p, _, _) | Op::AtomicRmw(_, p, _) | Op::CmpXchg(p, _, _)
                         if bar.is_some() && root_is(*p, "xcl_bar") => {}
+                    // The helper polls the LDS in a loop, even when the caller is acyclic.
+                    Op::Call(f, args) if multi && self.m.funcs[*f as usize].name == super::BARRIER_ARRIVE
+                        && root_is(args[0], "xcl_lds") => return None,
                     Op::Store(p, _, _) if lds.is_some() && root_is(*p, "xcl_lds") => {}
                     Op::Load(p, _) | Op::AtomicRmw(_, p, _) | Op::CmpXchg(p, _, _) if lds.is_some() && root_is(*p, "xcl_lds") => {
-                        if !spins.contains(&Block(b as u32)) { reads.insert(Block(b as u32)); }
+                        reads.insert(Block(b as u32));
                     }
                     Op::Call(f, args) if lds.is_some() && self.m.funcs[*f as usize].name == "dx.op.barrier"
                         && self.m.const_u64(args[1]) == Some(crate::gpu::dxil::ops::barrier::GROUP_SYNC as u64) => {}
@@ -191,9 +193,6 @@ impl Shader {
                             || (b == 0 && m == crate::gpu::dxil::ops::barrier::GROUP_SYNC as u64)) => {}
                     Op::AtomicRmw(super::RmwOp::Add, p, _) | Op::CmpXchg(p, _, _) if uses_spin && root_is(*p, "xcl_xc") => {}
                     Op::Load(p, _) | Op::Store(p, _, _) if uses_spin && root_is(*p, "xcl_xs") => {}
-                    Op::Call(f, args) if uses_spin && spins.contains(&Block(b as u32))
-                        && self.m.funcs[*f as usize].name == "dx.op.barrier"
-                        && self.m.const_u64(args[1]) == Some(crate::gpu::dxil::ops::barrier::TGSM_FENCE as u64) => {}
                     Op::Alloca(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => return None,
                     Op::Store(..) if has_xs && !uses_spin && exchange <= 1 => exchange = 1,
                     Op::Load(p, _) if self.m.global_root(*p).is_some_and(|g| self.m.globals[g].constant) => {}
@@ -419,7 +418,7 @@ impl Shader {
                     self.features.insert(if self.m.const_u64(args[2]) == Some(0) {
                         Feature::ResourceHeapIndexing
                     } else { Feature::SamplerHeapIndexing });
-                } else if name.starts_with("dx.op.wave") || name.starts_with("dx.op.quad") {
+                } else if name.starts_with("dx.op.wave") || name.starts_with("dx.op.quad") || name == super::SPIN_WAIT {
                     self.features.insert(Feature::WaveOps);
                 }
             }
@@ -720,6 +719,24 @@ impl Module {
         }
     }
 
+    // Budget for counter retry loops that the driver may inline at every call site.
+    fn dispatch_block_cost(&self, block: &[u32]) -> usize {
+        let poll = self.func_ids.get(super::SPIN_WAIT).copied();
+        let arrive = self.func_ids.get(super::BARRIER_ARRIVE).copied();
+        if poll.is_none() && arrive.is_none() { return block.len(); }
+        let mut cost = block.len();
+        for &i in block {
+            if let Op::Call(f, _) = self.insts[i as usize].op {
+                if Some(f) == poll || Some(f) == arrive {
+                    if let Some(body) = &self.funcs[f as usize].helper_body {
+                        cost += body.instructions.len();
+                    }
+                }
+            }
+        }
+        cost
+    }
+
     /// `uniform`: the program shares state across its thread group (guest
     /// LDS and barriers). A piece then starts only at a component that every
     /// thread enters exactly once, so the group meets at each cut and a guest
@@ -727,7 +744,7 @@ impl Module {
     /// loop over a block of `uniform` keeps the whole program.
     pub(crate) fn dispatch_plan(&self, limit: usize, uniform: Option<&HashSet<Block>>) -> Option<Plan> {
         let (order, _) = self.block_layout();
-        let count = |b: usize| self.blocks[b].len();
+        let count = |b: usize| self.dispatch_block_cost(&self.blocks[b]);
         if limit == 0 || order.iter().copied().map(count).sum::<usize>() <= limit {
             return None;
         }
@@ -781,16 +798,6 @@ impl Module {
             }
             components.push((cost, component));
         }
-        // A wait polling the peer's counter cannot complete if the peer's
-        // signal was deferred to another dispatch. Pack these SCCs together.
-        let mut through: Vec<usize> = (0..components.len()).collect();
-        for region in &self.spin_regions {
-            let mut span = region.iter().map(|b| stages[b.0 as usize]).filter(|&i| i != usize::MAX);
-            if let Some(i) = span.next() {
-                let (lo, hi) = span.fold((i, i), |(lo, hi), i| (lo.min(i), hi.max(i)));
-                through[lo] = through[lo].max(hi);
-            }
-        }
         // Components are in topological order. A cut before component `i`
         // is crossed once by every thread when no earlier edge jumps past `i`
         // and no earlier block returns.
@@ -813,14 +820,12 @@ impl Module {
         let mut used = 0;
         while i < components.len() {
             let first = i;
-            let mut last = i;
             let mut cost = 0;
-            while i <= last || (i < components.len() && !starts[i]) {
-                last = last.max(through[i]);
+            while i == first || (i < components.len() && !starts[i]) {
                 cost += components[i].0;
                 i += 1;
             }
-            // An indivisible component, spin region, or non-uniform span may
+            // An indivisible component or non-uniform span may
             // exceed the soft target and occupy its own piece up to 4x limit.
             let cap = limit.saturating_mul(4);
             if cost > cap { return None; }

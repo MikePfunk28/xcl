@@ -316,9 +316,11 @@ pub struct Lw {
     /// multi-wave early-exit-safe `s_barrier` counters: `(groupshared, base)` where `base` is
     /// `XCL_BAR_ALIVE` and `base + 1` is `XCL_BAR_STATE` (`(gen: 20, arrived: 12)`).
     pub safe_bar: Option<(super::ops::GroupShared, u32)>,
-    /// console waves per group, this thread's console wave and its partner half's lanes
+    /// Console waves per group.
     pub waves: u32,
-    pub cw: Value,
+    /// Own and peer slot bases (words), then own and peer arrival counter pointers.
+    pub spin_bases: Option<[Value; 4]>,
+    /// Lanes in the partner half.
     pub xn: Value,
     /// a compute program whose lanes outside the launch EXEC have left (`kernel::compute_gate`):
     /// that EXEC (lo, hi), every running lane's bit of which is set
