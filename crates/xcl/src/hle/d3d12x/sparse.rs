@@ -10493,6 +10493,44 @@ mod tests {
 
     #[test]
     #[ignore = "manual release CPU staging comparison"]
+    fn bench_upload_ab_sparse_mapped() {
+        for size in [4096usize, 65536, 262144] {
+            let src: Vec<u8> = (0..size).map(|i| (i ^ (i >> 8)) as u8).collect();
+            let jobs = [UploadCopy { window: 0, source: src.as_ptr() as usize, offset: 0, bytes: size }];
+            crate::gpu::recomp::runner::with_upload_pair(size, |mut rings| {
+                let mut journals = [Vec::with_capacity(size / CHUNK), Vec::with_capacity(size / CHUNK)];
+                let mut times = [Vec::new(), Vec::new()];
+                for sample in 0..32 {
+                    for method in [sample % 2, 1 - sample % 2] {
+                        let ring = &mut rings[method];
+                        let journal = &mut journals[method];
+                        let start = std::time::Instant::now();
+                        for _ in 0..128 {
+                            journal.clear();
+                            if method == 0 {
+                                for (index, chunk) in src.chunks_exact(CHUNK).enumerate() {
+                                    journal.push(HashUpdate { at: index * CHUNK, hash: chunk_hash(chunk) });
+                                }
+                                ring.copy_from_slice(&src);
+                            } else {
+                                unsafe { run_copies(&jobs, ring.as_mut_ptr(), journal) };
+                            }
+                            std::hint::black_box((&*ring, &*journal));
+                        }
+                        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+                        if sample > 0 { times[method].push(start.elapsed() / 128); }
+                    }
+                }
+                assert_eq!(rings[0], rings[1]);
+                assert_eq!(journals[0], journals[1]);
+                for samples in &mut times { samples.sort_unstable(); }
+                eprintln!("sparse {size} bytes: separate {:?}, fused {:?}", times[0][15], times[1][15]);
+            });
+        }
+    }
+
+    #[test]
+    #[ignore = "manual release CPU staging comparison"]
     fn bench_upload_ab_sparse() {
         for size in [4096usize, 65536, 262144] {
             let src: Vec<u8> = (0..size).map(|i| (i ^ (i >> 8)) as u8).collect();
