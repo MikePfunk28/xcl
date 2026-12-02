@@ -74,6 +74,12 @@ AMD_RE = re.compile(
     r"\b(amd(?!\s+(?:ryzen|epyc|threadripper|athlon))|radeon|rdna\s*\d*|rx\s*\d{3,4}\w*|wave64)\b",
     re.I,
 )
+# The card a merge check ran on: GPU names only (no bare "AMD", which is often the CPU, and no wave64), and
+# NVIDIA names written without a space ("RTX5070 Ti").
+HW_NVIDIA_RE = re.compile(r"\b(?:nvidia|geforce|(?:rtx|gtx)(?=\s*\d|\b))", re.I)
+HW_AMD_RE = re.compile(r"\b(?:radeon|rdna\s*\d*|rx\s*\d{3,4}\w*|\d{4}\s*(?:xtx|xt|gre))\b", re.I)
+# "not tested on AMD" and the like: the rest of the line after "not tested" / "untested" names no card it ran on
+NOT_TESTED_RE = re.compile(r"\(?\s*(?:not|un)\s*tested.*$", re.I | re.M)
 BODY_TEST_SECTION_RE = re.compile(r"\*\*(?:Tested|Regression run|Not tested|AI use)\*\*", re.I)
 # Matches a SHA in `head: abcdef1234` or ``head: [`abcdef1`](url)`` or `head: \`abcdef1\``
 HEAD_SHA_RE = re.compile(r"^\s*head\s*:\s*(?:\[?`?([0-9a-fA-F]{7,40})`?\]?)", re.I)
@@ -296,8 +302,9 @@ def parse_merge_checks(
         # Detect which GPU vendor(s) the tester ran on (prefer hardware line if present)
         hw_lines = [ln for ln in lines[1:] if ln.lower().startswith("hardware")]
         hw_text = "\n".join(hw_lines) if hw_lines else body
-        hw_nv = bool(re.search(r"\b(nvidia|rtx|gtx|geforce)\b", hw_text, re.I))
-        hw_amd = bool(AMD_RE.search(hw_text))
+        hw_text = NOT_TESTED_RE.sub("", hw_text)
+        hw_nv = bool(HW_NVIDIA_RE.search(hw_text))
+        hw_amd = bool(HW_AMD_RE.search(hw_text))
 
         by_user[user.lower()] = {
             "user": user,
@@ -345,25 +352,32 @@ def extract_gate_statuses(check_runs: list[dict[str, Any]]) -> tuple[str, str]:
 PENDING_STATES = ("QUEUED", "IN_PROGRESS", "PENDING", "WAITING", "REQUESTED")
 
 
+def missing_vendor_tests(gpu_targets: list[str], merge_checks: dict[str, Any]) -> list[str]:
+    """GPU vendors the PR targets that no safe merge check ran on: these keep needs:<vendor>-test and hold back
+    ready-to-merge, however many safe checks there are (two checks on NVIDIA do not make a gpu:both change ready)."""
+    return [v for v in ("nvidia", "amd") if v in gpu_targets and not merge_checks[f"tested_{v}"]]
+
+
 def merge_check_state_labels(gpu_targets: list[str], merge_checks: dict[str, Any]) -> set[str]:
     labels: set[str] = set()
     safe = merge_checks["safe_count"]
     not_yet = merge_checks["not_yet_count"]
+    missing_vendor = missing_vendor_tests(gpu_targets, merge_checks)
     if safe >= 1 and not_yet >= 1:
         labels.add("checks-disagree")
     elif safe >= 2 and not_yet == 0:
-        labels.add("ready-to-merge")
+        if not missing_vendor:
+            labels.add("ready-to-merge")
     elif safe == 1 and not_yet == 0:
         labels.add("needs-2nd-check")
     elif not_yet == 0:
         labels.add("needs-1st-check")
 
-    still_needs_testing = (safe < 2 and not_yet == 0) or (safe >= 1 and not_yet >= 1)
+    # only once a safe check exists: these labels keep a PR open (stale.yml), and a PR nobody checked may still go stale
+    still_needs_testing = safe >= 1
     if still_needs_testing:
-        if "nvidia" in gpu_targets and not merge_checks["tested_nvidia"]:
-            labels.add("needs:nvidia-test")
-        if "amd" in gpu_targets and not merge_checks["tested_amd"]:
-            labels.add("needs:amd-test")
+        for v in missing_vendor:
+            labels.add(f"needs:{v}-test")
     return labels
 
 
@@ -843,6 +857,7 @@ def cmd_build_feed(
 
         areas = classify_areas(files)
         gpu_targets = classify_gpu_targets(files, pr["title"], body)
+        rule_targets = gpu_targets
         tier = classify_test_tier(files, pr["title"], labels)
         testing_hint = build_testing_hint(areas, gpu_targets, tier)
         red_flags: list[str] = []
@@ -862,7 +877,8 @@ def cmd_build_feed(
             )
             sync_pr_labels(gh, repo, num, labels, desired)
 
-        if mc["safe_count"] >= 2 and mc["not_yet_count"] == 0:
+        # as the labels: stays in `items` (with needs_amd / needs_nvidia) while a vendor it targets has no safe check
+        if mc["safe_count"] >= 2 and mc["not_yet_count"] == 0 and not missing_vendor_tests(gpu_targets, mc):
             ready_to_merge.append({
                 "number": num,
                 "title": pr["title"],
@@ -908,8 +924,9 @@ def cmd_build_feed(
             red_flags = llm_res.get("red_flags", [])
             triaged_by = model
 
-        needs_nvidia = "nvidia" in gpu_targets and not mc["tested_nvidia"]
-        needs_amd = "amd" in gpu_targets and not mc["tested_amd"]
+        # from the rule-based targets, as the labels and the ready_to_merge test above (not the LLM's)
+        needs_nvidia = "nvidia" in rule_targets and not mc["tested_nvidia"]
+        needs_amd = "amd" in rule_targets and not mc["tested_amd"]
 
         items.append({
             "number": num,

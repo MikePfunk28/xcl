@@ -86,6 +86,39 @@ class TestMergeCheckParsing(unittest.TestCase):
         self.assertTrue(mc["tested_nvidia"])
         self.assertTrue(mc["tested_amd"])
 
+    def test_card_a_check_ran_on(self):
+        head = "d338db7a8e24aeb0f42c4c96d98bacd651550f29"
+
+        def vendors(hw):
+            body = f"merge-check\nhead: {head}\nverdict: safe to merge\nhardware / tool: {hw}"
+            mc = tp.parse_merge_checks([{"author": "a", "body": body}], "pr_author", head)
+            return {v for v in ("nvidia", "amd") if mc[f"tested_{v}"]}
+
+        # examples from the review of #3709
+        self.assertEqual(vendors("RTX 4090 (not tested on AMD)"), {"nvidia"})
+        self.assertEqual(vendors("RTX 5070 Ti, AMD 9800X3D, Windows 11"), {"nvidia"})
+        self.assertEqual(vendors("RTX 5070 Ti, AMD Ryzen 7 9800X3D"), {"nvidia"})
+        self.assertEqual(vendors("RTX 4080, wave64 split in halves"), {"nvidia"})
+        self.assertEqual(vendors("RTX5070 Ti"), {"nvidia"})
+        self.assertEqual(vendors("GTX1080"), {"nvidia"})
+        self.assertEqual(vendors("NVIDIA GeForce RTX 4080"), {"nvidia"})
+        self.assertEqual(vendors("RX 9070 XT (RDNA4)"), {"amd"})
+        self.assertEqual(vendors("Radeon 780M iGPU"), {"amd"})
+        self.assertEqual(vendors("AMD 7900 XTX"), {"amd"})
+        self.assertEqual(vendors("RTX 4080 + RX 6800"), {"nvidia", "amd"})
+        self.assertEqual(vendors("Intel Arc A770"), set())
+
+    def test_amd_only_pr_needs_only_an_amd_check(self):
+        mc = {"safe_count": 2, "not_yet_count": 0, "tested_nvidia": True, "tested_amd": False, "title_run": True}
+        labels = tp.compute_managed_labels(
+            files=["crates/xcl/src/gpu/recomp/lower.rs"], title="Recompiler: native wave64 on RDNA", body="",
+            existing_labels=set(), is_draft=False, is_conflicting=False,
+            ci_state="SUCCESS", pr_check_state="SUCCESS", merge_checks=mc)
+        self.assertIn("gpu:amd", labels)
+        self.assertIn("needs:amd-test", labels)
+        self.assertNotIn("needs:nvidia-test", labels)
+        self.assertNotIn("ready-to-merge", labels)
+
     def test_managed_labels_needs_2nd_check_and_amd_needed(self):
         mc = {
             "safe_count": 1,
@@ -145,6 +178,43 @@ class TestMergeCheckParsing(unittest.TestCase):
         labels = self._labels_for_gates("FAILURE", "IN_PROGRESS", {"needs-2nd-check", "needs:amd-test"})
         self.assertNotIn("needs-2nd-check", labels)
         self.assertNotIn("needs:amd-test", labels)
+
+    def _both_gpus_with_two_safe_checks(self, tested_amd):
+        mc = {"safe_count": 2, "not_yet_count": 0, "tested_nvidia": True, "tested_amd": tested_amd}
+        return tp.compute_managed_labels(
+            files=["crates/xcl/src/hle/d3d12x/sparse.rs"],
+            title="D3D12.X: sparse tile mapping",
+            body="",
+            existing_labels=set(),
+            is_draft=False,
+            is_conflicting=False,
+            ci_state="SUCCESS",
+            pr_check_state="SUCCESS",
+            merge_checks=mc,
+        )
+
+    def test_two_safe_checks_on_nvidia_only_still_need_an_amd_test(self):
+        labels = self._both_gpus_with_two_safe_checks(tested_amd=False)
+        self.assertIn("gpu:both", labels)
+        self.assertIn("needs:amd-test", labels)
+        self.assertNotIn("ready-to-merge", labels)
+
+    def test_unchecked_pr_gets_no_vendor_label(self):
+        # needs:*-test keep a PR from going stale, so they wait for a first safe check (review of #3709)
+        mc = {"safe_count": 0, "not_yet_count": 0, "tested_nvidia": False, "tested_amd": False}
+        labels = tp.compute_managed_labels(
+            files=["crates/xcl/src/hle/d3d12x/sparse.rs"], title="D3D12.X: sparse tile mapping", body="",
+            existing_labels=set(), is_draft=False, is_conflicting=False,
+            ci_state="SUCCESS", pr_check_state="SUCCESS", merge_checks=mc)
+        self.assertIn("needs-1st-check", labels)
+        self.assertNotIn("needs:amd-test", labels)
+        self.assertNotIn("needs:nvidia-test", labels)
+
+    def test_two_safe_checks_on_both_vendors_are_ready(self):
+        labels = self._both_gpus_with_two_safe_checks(tested_amd=True)
+        self.assertIn("ready-to-merge", labels)
+        self.assertNotIn("needs:amd-test", labels)
+        self.assertNotIn("needs:nvidia-test", labels)
 
     def test_managed_labels_conflict_and_failed_pr_check(self):
         mc = {"safe_count": 0, "not_yet_count": 0, "tested_nvidia": False, "tested_amd": False}
