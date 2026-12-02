@@ -179,10 +179,11 @@ class TestMergeCheckParsing(unittest.TestCase):
         self.assertNotIn("needs-2nd-check", labels)
         self.assertNotIn("needs:amd-test", labels)
 
-    def _both_gpus_with_two_safe_checks(self, tested_amd):
-        mc = {"safe_count": 2, "not_yet_count": 0, "tested_nvidia": True, "tested_amd": tested_amd}
+    def _both_gpus_with_two_safe_checks(self, tested_amd, title_run=True, files=None):
+        mc = {"safe_count": 2, "not_yet_count": 0, "tested_nvidia": True, "tested_amd": tested_amd,
+              "title_run": title_run}
         return tp.compute_managed_labels(
-            files=["crates/xcl/src/hle/d3d12x/sparse.rs"],
+            files=files or ["crates/xcl/src/hle/d3d12x/sparse.rs"],
             title="D3D12.X: sparse tile mapping",
             body="",
             existing_labels=set(),
@@ -215,6 +216,46 @@ class TestMergeCheckParsing(unittest.TestCase):
         self.assertIn("ready-to-merge", labels)
         self.assertNotIn("needs:amd-test", labels)
         self.assertNotIn("needs:nvidia-test", labels)
+        self.assertNotIn("needs:title-run", labels)
+
+    def test_runtime_change_without_a_title_run_is_not_ready(self):
+        labels = self._both_gpus_with_two_safe_checks(tested_amd=True, title_run=False)
+        self.assertIn("needs:title-run", labels)
+        self.assertNotIn("ready-to-merge", labels)
+
+    def test_test_only_change_needs_no_title_run(self):
+        labels = self._both_gpus_with_two_safe_checks(
+            tested_amd=True, title_run=False, files=["crates/xcl/tests/frame_clock.rs"])
+        self.assertNotIn("needs:title-run", labels)
+
+    def test_test_only_label_needs_no_title_run(self):
+        mc = {"safe_count": 2, "not_yet_count": 0, "tested_nvidia": True, "tested_amd": True, "title_run": False}
+        labels = tp.compute_managed_labels(
+            files=["crates/xcl/src/hle/d3d12x/sparse.rs"], title="D3D12.X: sparse tile mapping", body="",
+            existing_labels={"test-only"}, is_draft=False, is_conflicting=False,
+            ci_state="SUCCESS", pr_check_state="SUCCESS", merge_checks=mc)
+        self.assertNotIn("needs:title-run", labels)
+        self.assertIn("ready-to-merge", labels)
+
+    def test_parses_title_run_lines(self):
+        head = "d338db7a8e24aeb0f42c4c96d98bacd651550f29"
+
+        def check(line):
+            body = f"merge-check\nhead: {head}\n{line}\nverdict: safe to merge\nhardware / tool: RTX 4080"
+            return tp.parse_merge_checks([{"author": "a", "body": body}], "pr_author", head)["title_run"]
+
+        self.assertTrue(check("title run: retail title, RTX 4080, 300 s in the world, 0 removals, 0 crashes"))
+        self.assertFalse(check("title run: none"))
+        self.assertFalse(check("title run: <for a change to crates/xcl/src outside tests: ...>"))
+        self.assertFalse(check("review: read the whole diff"))
+        # review of #3709: only a positive form with the time in the world counts
+        self.assertTrue(check("title run: retail title, 15 min in the world, no crash, no device removal, 3.1 presents/s"))
+        self.assertFalse(check("title run: not run"))
+        self.assertFalse(check("title run: skipped (no GPU)"))
+        self.assertFalse(check("title run: no"))
+        self.assertFalse(check("title run: did not reach the world in 300 s"))
+        self.assertFalse(check("title run: n/a"))
+        self.assertFalse(check("title run: retail title reached the world"))  # no time in the world
 
     def test_managed_labels_conflict_and_failed_pr_check(self):
         mc = {"safe_count": 0, "not_yet_count": 0, "tested_nvidia": False, "tested_amd": False}

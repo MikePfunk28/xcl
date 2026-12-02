@@ -50,6 +50,7 @@ MANAGED_LABELS = frozenset({
     "gpu:both",
     "needs:nvidia-test",
     "needs:amd-test",
+    "needs:title-run",
     "area:d3d12",
     "area:recompiler",
     "area:shaders",
@@ -84,6 +85,21 @@ BODY_TEST_SECTION_RE = re.compile(r"\*\*(?:Tested|Regression run|Not tested|AI u
 # Matches a SHA in `head: abcdef1234` or ``head: [`abcdef1`](url)`` or `head: \`abcdef1\``
 HEAD_SHA_RE = re.compile(r"^\s*head\s*:\s*(?:\[?`?([0-9a-fA-F]{7,40})`?\]?)", re.I)
 VERDICT_RE = re.compile(r"^\s*verdict\s*:\s*(.+?)\s*$", re.I)
+# `title run:` of the #3041 template: a real run of a title into its world. It counts only in a positive form, with
+# the time spent in the world ("300 s", "15 min"); "not run", "no run", "skipped", "none", "n/a", "did not reach"
+# and the template's placeholder do not count ("no crash" / "no device removal" do: they describe a run).
+TITLE_RUN_RE = re.compile(r"^\s*title run\s*:\s*(.+?)\s*$", re.I)
+TITLE_RUN_TIME_RE = re.compile(r"\d+\s*(?:s|sec|secs|seconds|min|mins|minutes)\b", re.I)
+TITLE_RUN_NEGATIVE_RE = re.compile(
+    r"(?:^\s*[<-])|\b(?:not\s+(?:run|tested|reached|done|possible|applicable)|no\s+(?:run|title|world|game|gpu)"
+    r"|skip(?:ped)?|none|n/a|(?:didn't|did\s+not|couldn't|could\s+not)\s+(?:run|reach|load|get)"
+    r"|without\s+(?:a\s+)?(?:run|title|world|game))\b",
+    re.I,
+)
+
+
+def is_title_run(text: str) -> bool:
+    return bool(TITLE_RUN_TIME_RE.search(text)) and not TITLE_RUN_NEGATIVE_RE.search(text)
 
 MEMORY_PATHS = (
     "crates/xcl/src/gpu/uma.rs",
@@ -282,7 +298,11 @@ def parse_merge_checks(
 
         sha_match = None
         verdict = None
+        title_run = False
         for ln in lines[1:]:
+            tm = TITLE_RUN_RE.match(ln)
+            if tm and is_title_run(tm.group(1)):
+                title_run = True
             if sha_match is None:
                 m = HEAD_SHA_RE.match(ln)
                 if m:
@@ -311,12 +331,14 @@ def parse_merge_checks(
             "verdict": verdict,
             "nvidia": hw_nv,
             "amd": hw_amd,
+            "title_run": title_run,
         }
 
     safe_users = sorted(v["user"] for v in by_user.values() if v["verdict"] == "safe")
     not_yet_users = sorted(v["user"] for v in by_user.values() if v["verdict"] == "not_yet")
     tested_nvidia = any(v["nvidia"] for v in by_user.values() if v["verdict"] == "safe")
     tested_amd = any(v["amd"] for v in by_user.values() if v["verdict"] == "safe")
+    title_run = any(v["title_run"] for v in by_user.values() if v["verdict"] == "safe")
 
     return {
         "safe_users": safe_users,
@@ -325,6 +347,7 @@ def parse_merge_checks(
         "not_yet_count": len(not_yet_users),
         "tested_nvidia": tested_nvidia,
         "tested_amd": tested_amd,
+        "title_run": title_run,
     }
 
 
@@ -358,15 +381,29 @@ def missing_vendor_tests(gpu_targets: list[str], merge_checks: dict[str, Any]) -
     return [v for v in ("nvidia", "amd") if v in gpu_targets and not merge_checks[f"tested_{v}"]]
 
 
-def merge_check_state_labels(gpu_targets: list[str], merge_checks: dict[str, Any]) -> set[str]:
+def is_runtime_change(files: list[str]) -> bool:
+    """The PR changes XCL's runtime (crates/xcl/src outside test files), so it needs a real title run."""
+    return any(f.startswith("crates/xcl/src/") and "test" not in f.lower() for f in files)
+
+
+def needs_title_run(files: list[str], merge_checks: dict[str, Any], labels: Any = ()) -> bool:
+    """#3041: a runtime change is ready only when a safe check reports a real run of a title into its world
+    (not for a PR a maintainer labelled `test-only`)."""
+    return is_runtime_change(files) and not merge_checks.get("title_run", False) and "test-only" not in labels
+
+
+def merge_check_state_labels(
+    gpu_targets: list[str], merge_checks: dict[str, Any], files: list[str] | None = None, pr_labels: Any = ()
+) -> set[str]:
     labels: set[str] = set()
     safe = merge_checks["safe_count"]
     not_yet = merge_checks["not_yet_count"]
     missing_vendor = missing_vendor_tests(gpu_targets, merge_checks)
+    missing_run = needs_title_run(files or [], merge_checks, pr_labels)
     if safe >= 1 and not_yet >= 1:
         labels.add("checks-disagree")
     elif safe >= 2 and not_yet == 0:
-        if not missing_vendor:
+        if not missing_vendor and not missing_run:
             labels.add("ready-to-merge")
     elif safe == 1 and not_yet == 0:
         labels.add("needs-2nd-check")
@@ -378,6 +415,8 @@ def merge_check_state_labels(gpu_targets: list[str], merge_checks: dict[str, Any
     if still_needs_testing:
         for v in missing_vendor:
             labels.add(f"needs:{v}-test")
+        if missing_run:
+            labels.add("needs:title-run")
     return labels
 
 
@@ -423,7 +462,7 @@ def compute_managed_labels(
         and pr_check_state in ("SUCCESS", *PENDING_STATES)
     )
     if gates_green or gates_pending:
-        state_labels = merge_check_state_labels(gpu_targets, merge_checks)
+        state_labels = merge_check_state_labels(gpu_targets, merge_checks, files, existing_labels)
         if gates_pending:
             # A body edit restarts the PR description check, and nothing reruns triage when
             # it finishes. Keep the labels that still hold, but add none until the gates pass.
@@ -878,7 +917,8 @@ def cmd_build_feed(
             sync_pr_labels(gh, repo, num, labels, desired)
 
         # as the labels: stays in `items` (with needs_amd / needs_nvidia) while a vendor it targets has no safe check
-        if mc["safe_count"] >= 2 and mc["not_yet_count"] == 0 and not missing_vendor_tests(gpu_targets, mc):
+        if (mc["safe_count"] >= 2 and mc["not_yet_count"] == 0 and not missing_vendor_tests(gpu_targets, mc)
+                and not needs_title_run(files, mc, labels)):
             ready_to_merge.append({
                 "number": num,
                 "title": pr["title"],
