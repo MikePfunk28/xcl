@@ -535,7 +535,8 @@ impl Module {
     }
 
     /// Participating lanes fence their exchange stores, elect one lane to signal and
-    /// poll the partner, broadcast its result and fence before loading the peer slots.
+    /// poll the partner, all of them going round the polling loop with it, and fence
+    /// before loading the peer slots.
     /// Failure stays latched in the sign bit. Otherwise a missing partner returns zero and a successful exchange returns one.
     pub(super) fn spin_wait(&mut self, own: Value, other: Value, epoch: Value, partners: Value, prior: Value) -> Value {
         let f = if let Some(&f) = self.func_ids.get(SPIN_WAIT) {
@@ -562,7 +563,16 @@ impl Module {
             let read_op = self.i32c(118);
             let yes = self.i1c(true);
             let [own, other, epoch, partners, prior] = [0, 1, 2, 3, 4].map(Value::Inst);
-            let [outer, participating_lanes, entry, poll, threshold, budget, timeout, raced, success, exit, end] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map(Block);
+            // Every participating lane runs the polling loop and takes each branch together: the
+            // values that decide one are read from the first lane (`waveReadLaneFirst`), and only
+            // the arrival add, the counter load and the timeout CAS are that lane's alone. A form
+            // in which the other lanes skip straight to the end counts on them waiting there for
+            // the polling lane before they load the peer's slots; NVIDIA's compiler does not keep
+            // that once the loop is written into the caller. The loop is a plain while loop (one
+            // back edge, one exit; the outcome is selected, not branched to): dxil-spirv's
+            // structurizer leaves a loop with several exits and selections inside spinning.
+            let [outer, participating_lanes, signal, signalled, poll, load, loaded, cas, after, exit, end] =
+                [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map(Block);
             let zero = self.i32c(0);
             let one = self.i32c(1);
             let fail = self.i32c(0x8000_0000);
@@ -584,49 +594,67 @@ impl Module {
             emit(void, Op::Call(fence, fence_args.clone()));
             let lanes = emit(word, Op::Call(count, vec![count_op, yes]));
             let first = emit(bit, Op::Call(first, vec![first_op]));
-            emit(void, Op::CondBr(first, entry, exit));
+            emit(void, Op::CondBr(first, signal, signalled));
 
+            // One lane signals the arrival of all.
+            let added = emit(word, Op::AtomicRmw(RmwOp::Add, own, lanes));
+            emit(void, Op::Br(signalled));
+            let old = emit(word, Op::Phi(vec![(added, signal), (zero, participating_lanes)]));
+            let old = emit(word, Op::Call(read, vec![read_op, old]));
             // Either counter reaching its high bit invalidates the exchange.
-            let old = emit(word, Op::AtomicRmw(RmwOp::Add, own, lanes));
-            let after = emit(word, Op::Bin(BinOp::Add, old, lanes, 0));
-            let bounds = emit(word, Op::Bin(BinOp::Or, old, after, 0));
+            let after_add = emit(word, Op::Bin(BinOp::Add, old, lanes, 0));
+            let bounds = emit(word, Op::Bin(BinOp::Or, old, after_add, 0));
             let bounds = emit(word, Op::Bin(BinOp::Or, bounds, need, 0));
             let bad = emit(bit, Op::Cmp(Pred::SLt, bounds, zero));
             emit(void, Op::CondBr(bad, exit, poll));
 
+            // Each pass: one lane loads the peer's counter, all read it.
             let n = emit(word, Op::Phi(Vec::new()));
-            let c = emit(word, Op::AtomicRmw(RmwOp::Add, other, zero));
+            emit(void, Op::CondBr(first, load, loaded));
+            let polled = emit(word, Op::AtomicRmw(RmwOp::Add, other, zero));
+            emit(void, Op::Br(loaded));
+            let seen = emit(word, Op::Phi(vec![(polled, load), (zero, poll)]));
+            let c = emit(word, Op::Call(read, vec![read_op, seen]));
             let failed = emit(bit, Op::Cmp(Pred::SLt, c, zero));
-            emit(void, Op::CondBr(failed, exit, threshold));
-
             let done = emit(bit, Op::Cmp(Pred::UGe, c, need));
-            emit(void, Op::CondBr(done, success, budget));
-
             let n1 = emit(word, Op::Bin(BinOp::Add, n, one, 0));
             let out = emit(bit, Op::Cmp(Pred::UGe, n1, limit));
-            emit(void, Op::CondBr(out, timeout, poll));
-
-            // At timeout, publish failure only if the peer has not advanced.
-            let marked = emit(word, Op::Bin(BinOp::Or, c, fail, 0));
-            let exchanged = emit(pair, Op::CmpXchg(other, c, marked));
-            let actual = emit(word, Op::Extract(exchanged, 0));
+            // Past the budget, publish failure only if the peer has not advanced (one lane's CAS).
+            let settled = emit(bit, Op::Bin(BinOp::Or, failed, done, 0));
+            let open = emit(bit, Op::Bin(BinOp::Xor, settled, yes, 0));
+            let timed_out = emit(bit, Op::Bin(BinOp::And, out, open, 0));
+            let mark = emit(bit, Op::Bin(BinOp::And, timed_out, first, 0));
+            let failure = emit(word, Op::Bin(BinOp::Or, c, fail, 0));
+            emit(void, Op::CondBr(mark, cas, after));
+            let exchanged = emit(pair, Op::CmpXchg(other, c, failure));
+            let swapped = emit(word, Op::Extract(exchanged, 0));
+            emit(void, Op::Br(after));
+            let actual = emit(word, Op::Phi(vec![(swapped, cas), (zero, loaded)]));
+            let actual = emit(word, Op::Call(read, vec![read_op, actual]));
             let marked_partner = emit(bit, Op::Cmp(Pred::Eq, actual, c));
             let already_failed = emit(bit, Op::Cmp(Pred::SLt, actual, zero));
-            let failed = emit(bit, Op::Bin(BinOp::Or, marked_partner, already_failed, 0));
-            emit(void, Op::CondBr(failed, exit, raced));
+            let lost = emit(bit, Op::Bin(BinOp::Or, marked_partner, already_failed, 0));
+            let raced_done = emit(bit, Op::Cmp(Pred::UGe, actual, need));
+            let timeout_fail = emit(bit, Op::Bin(BinOp::And, timed_out, lost, 0));
+            let won = emit(bit, Op::Bin(BinOp::Xor, lost, yes, 0));
+            let timeout_ok = emit(bit, Op::Bin(BinOp::And, timed_out, won, 0));
+            let timeout_ok = emit(bit, Op::Bin(BinOp::And, timeout_ok, raced_done, 0));
+            let fails = emit(bit, Op::Bin(BinOp::Or, failed, timeout_fail, 0));
+            // (a failed counter is negative, so also `>= need` unsigned: failure goes first)
+            let intact = emit(bit, Op::Bin(BinOp::Xor, failed, yes, 0));
+            let met = emit(bit, Op::Bin(BinOp::And, done, intact, 0));
+            let succeeds = emit(bit, Op::Bin(BinOp::Or, met, timeout_ok, 0));
+            let stop = emit(bit, Op::Bin(BinOp::Or, fails, succeeds, 0));
+            let outcome = emit(word, Op::Select(succeeds, one, fail));
+            emit(void, Op::CondBr(stop, exit, poll));
 
-            let done = emit(bit, Op::Cmp(Pred::UGe, actual, need));
-            emit(void, Op::CondBr(done, success, poll));
-
-            emit(void, Op::Br(exit));
-            let result = emit(word, Op::Phi(vec![(one, participating_lanes), (fail, entry), (fail, poll), (fail, timeout), (one, success)]));
-            let result = emit(word, Op::Call(read, vec![read_op, result]));
+            let result = emit(word, Op::Phi(vec![(fail, signalled), (outcome, after)]));
             emit(void, Op::Call(fence, fence_args));
             emit(void, Op::Br(end));
             let result = emit(word, Op::Phi(vec![(skipped, outer), (result, exit)]));
-            // Close the polling phi now that its two backedges have SSA numbers.
+            // Close the polling phi now that its back edge has an SSA number.
             let poll_count = instructions.iter_mut().find(|i| matches!(&i.op, Op::Phi(v) if v.is_empty())).unwrap();
-            poll_count.op = Op::Phi(vec![(zero, entry), (n1, budget), (n1, raced)]);
+            poll_count.op = Op::Phi(vec![(zero, signalled), (n1, after)]);
             self.funcs[f as usize].helper_body = Some(Box::new(HelperBody { args: 5, blocks: 11, instructions, result }));
             f
         };
