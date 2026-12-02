@@ -112,6 +112,40 @@ class TestMergeCheckParsing(unittest.TestCase):
         self.assertNotIn("needs:nvidia-test", labels)
         self.assertNotIn("ready-to-merge", labels)
 
+    def _labels_for_gates(self, ci_state, pr_check_state, existing):
+        mc = {"safe_count": 1, "not_yet_count": 0, "tested_nvidia": True, "tested_amd": False}
+        return tp.compute_managed_labels(
+            files=["crates/xcl/src/hle/d3d12x/sparse.rs"],
+            title="D3D12.X: sparse tile mapping",
+            body="",
+            existing_labels=existing,
+            is_draft=False,
+            is_conflicting=False,
+            ci_state=ci_state,
+            pr_check_state=pr_check_state,
+            merge_checks=mc,
+        )
+
+    def test_pending_pr_check_keeps_merge_check_labels(self):
+        # A body edit restarts the PR description check (seen on #3038).
+        labels = self._labels_for_gates("SUCCESS", "IN_PROGRESS", {"needs-2nd-check", "needs:amd-test"})
+        self.assertIn("needs-2nd-check", labels)
+        self.assertIn("needs:amd-test", labels)
+
+    def test_pending_gates_add_no_merge_check_labels(self):
+        labels = self._labels_for_gates("IN_PROGRESS", "QUEUED", set())
+        self.assertNotIn("needs-2nd-check", labels)
+        self.assertNotIn("needs:amd-test", labels)
+
+    def test_pending_gates_drop_labels_the_checks_no_longer_support(self):
+        labels = self._labels_for_gates("SUCCESS", "IN_PROGRESS", {"ready-to-merge"})
+        self.assertNotIn("ready-to-merge", labels)
+
+    def test_failed_gate_still_removes_merge_check_labels(self):
+        labels = self._labels_for_gates("FAILURE", "IN_PROGRESS", {"needs-2nd-check", "needs:amd-test"})
+        self.assertNotIn("needs-2nd-check", labels)
+        self.assertNotIn("needs:amd-test", labels)
+
     def test_managed_labels_conflict_and_failed_pr_check(self):
         mc = {"safe_count": 0, "not_yet_count": 0, "tested_nvidia": False, "tested_amd": False}
         labels = tp.compute_managed_labels(
@@ -156,6 +190,73 @@ class TestLlmTriageValidation(unittest.TestCase):
         self.assertIsNone(
             tp.validate_llm_triage('{"gpu_targets": [], "test_tier": 1, "testing_hint": ""}')
         )
+
+
+class FakeSearchClient:
+    def __init__(self, hits, pulls, commit_pulls=(), lag=0, hits_later=()):
+        self.hits = hits
+        self.pulls = pulls
+        self.commit_pulls = list(commit_pulls)
+        self.lag = lag
+        self.hits_later = list(hits_later)
+        self.searches = 0
+        self.paths = []
+
+    def rest(self, method, path, data=None):
+        self.paths.append(path)
+        if path.startswith("search/issues"):
+            self.searches += 1
+            hits = self.hits_later if self.searches > self.lag and self.hits_later else self.hits
+            return {"items": [{"number": n} for n in hits]}
+        if path.endswith("/pulls") and "/commits/" in path:
+            return [{"number": n} for n in self.commit_pulls]
+        return self.pulls[int(path.rsplit("/", 1)[1])]
+
+
+class TestFindOpenPrsForSha(unittest.TestCase):
+    SHA = "a" * 40
+
+    def find(self, gh):
+        self.sleeps = []
+        return tp.find_open_prs_for_sha(gh, "xcl-dev/xcl", self.SHA, sleep=self.sleeps.append)
+
+    def test_fork_pr_found_by_search(self):
+        gh = FakeSearchClient([3686], {3686: {"state": "open", "head": {"sha": self.SHA}}})
+        self.assertEqual(self.find(gh), [3686])
+        self.assertIn(self.SHA, gh.paths[0])
+        self.assertEqual(self.sleeps, [])
+
+    def test_no_match_retries_three_searches_then_returns_empty(self):
+        gh = FakeSearchClient([], {})
+        self.assertEqual(self.find(gh), [])
+        self.assertEqual(sum(p.startswith("search/") for p in gh.paths), 3)
+        self.assertEqual(self.sleeps, [10.0, 10.0])
+
+    def test_search_lag_found_on_retry(self):
+        gh = FakeSearchClient([], {7: {"state": "open", "head": {"sha": self.SHA}}}, lag=1, hits_later=[7])
+        self.assertEqual(self.find(gh), [7])
+        self.assertEqual(self.sleeps, [10.0])
+
+    def test_same_repo_pr_found_by_commit_pulls(self):
+        gh = FakeSearchClient([], {5: {"state": "open", "head": {"sha": self.SHA}}}, commit_pulls=[5])
+        self.assertEqual(self.find(gh), [5])
+
+    def test_several_open_prs_and_stale_hits(self):
+        gh = FakeSearchClient(
+            [12, 10, 11],
+            {
+                10: {"state": "open", "head": {"sha": self.SHA}},
+                11: {"state": "open", "head": {"sha": "b" * 40}},
+                12: {"state": "open", "head": {"sha": self.SHA}},
+            },
+            commit_pulls=[12],
+        )
+        self.assertEqual(self.find(gh), [10, 12])
+
+    def test_malformed_sha_makes_no_request(self):
+        gh = FakeSearchClient([1], {})
+        self.assertEqual(tp.find_open_prs_for_sha(gh, "xcl-dev/xcl", "abc+is:closed"), [])
+        self.assertEqual(gh.paths, [])
 
 
 if __name__ == "__main__":

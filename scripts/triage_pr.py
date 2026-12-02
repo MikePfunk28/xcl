@@ -15,6 +15,7 @@ import json
 import os
 import re
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -341,6 +342,31 @@ def extract_gate_statuses(check_runs: list[dict[str, Any]]) -> tuple[str, str]:
     return state_of(CI_CHECK_NAME), state_of(PR_CHECK_NAME)
 
 
+PENDING_STATES = ("QUEUED", "IN_PROGRESS", "PENDING", "WAITING", "REQUESTED")
+
+
+def merge_check_state_labels(gpu_targets: list[str], merge_checks: dict[str, Any]) -> set[str]:
+    labels: set[str] = set()
+    safe = merge_checks["safe_count"]
+    not_yet = merge_checks["not_yet_count"]
+    if safe >= 1 and not_yet >= 1:
+        labels.add("checks-disagree")
+    elif safe >= 2 and not_yet == 0:
+        labels.add("ready-to-merge")
+    elif safe == 1 and not_yet == 0:
+        labels.add("needs-2nd-check")
+    elif not_yet == 0:
+        labels.add("needs-1st-check")
+
+    still_needs_testing = (safe < 2 and not_yet == 0) or (safe >= 1 and not_yet >= 1)
+    if still_needs_testing:
+        if "nvidia" in gpu_targets and not merge_checks["tested_nvidia"]:
+            labels.add("needs:nvidia-test")
+        if "amd" in gpu_targets and not merge_checks["tested_amd"]:
+            labels.add("needs:amd-test")
+    return labels
+
+
 def compute_managed_labels(
     *,
     files: list[str],
@@ -370,31 +396,25 @@ def compute_managed_labels(
     if pr_check_state in ("FAILURE", "TIMED_OUT", "ACTION_REQUIRED"):
         desired.add("needs-pr-check")
 
-    gates_green = (
+    gates_open = (
         not is_draft
         and not is_conflicting
-        and ci_state == "SUCCESS"
-        and pr_check_state == "SUCCESS"
         and "duplicate" not in existing_labels
     )
-    if gates_green:
-        safe = merge_checks["safe_count"]
-        not_yet = merge_checks["not_yet_count"]
-        if safe >= 1 and not_yet >= 1:
-            desired.add("checks-disagree")
-        elif safe >= 2 and not_yet == 0:
-            desired.add("ready-to-merge")
-        elif safe == 1 and not_yet == 0:
-            desired.add("needs-2nd-check")
-        elif not_yet == 0:
-            desired.add("needs-1st-check")
-
-        still_needs_testing = (safe < 2 and not_yet == 0) or (safe >= 1 and not_yet >= 1)
-        if still_needs_testing:
-            if "nvidia" in gpu_targets and not merge_checks["tested_nvidia"]:
-                desired.add("needs:nvidia-test")
-            if "amd" in gpu_targets and not merge_checks["tested_amd"]:
-                desired.add("needs:amd-test")
+    gates_green = gates_open and ci_state == "SUCCESS" and pr_check_state == "SUCCESS"
+    gates_pending = (
+        gates_open
+        and not gates_green
+        and ci_state in ("SUCCESS", *PENDING_STATES)
+        and pr_check_state in ("SUCCESS", *PENDING_STATES)
+    )
+    if gates_green or gates_pending:
+        state_labels = merge_check_state_labels(gpu_targets, merge_checks)
+        if gates_pending:
+            # A body edit restarts the PR description check, and nothing reruns triage when
+            # it finishes. Keep the labels that still hold, but add none until the gates pass.
+            state_labels &= existing_labels
+        desired.update(state_labels)
 
     return desired
 
@@ -517,6 +537,38 @@ def cmd_triage_one(gh: GitHubClient, repo: str, pr_number: int) -> None:
     )
     added, removed = sync_pr_labels(gh, repo, pr_number, existing, desired)
     print(f"PR #{pr_number}: added={added} removed={removed} ci={ci_state} pr_check={pr_check_state} safe={mc['safe_count']}")
+
+
+def find_open_prs_for_sha(
+    gh: GitHubClient,
+    repo: str,
+    head_sha: str,
+    tries: int = 3,
+    delay: float = 10.0,
+    sleep: Any = time.sleep,
+) -> list[int]:
+    """Open PRs whose head is head_sha.
+
+    Issue search finds fork PRs, which commits/{sha}/pulls misses, but its index can lag a fresh
+    push; retry a few times, one search per try, and try commits/{sha}/pulls for same-repo PRs.
+    """
+    if not re.fullmatch(r"[0-9a-f]{40}", head_sha or ""):
+        return []
+    for attempt in range(tries):
+        if attempt:
+            sleep(delay)
+        found = gh.rest("GET", f"search/issues?q=repo:{repo}+is:pr+is:open+{head_sha}&per_page=20")
+        candidates = {item.get("number") for item in found.get("items") or []}
+        for pr in gh.rest("GET", f"repos/{repo}/commits/{head_sha}/pulls") or []:
+            candidates.add(pr.get("number"))
+        numbers: list[int] = []
+        for number in sorted(n for n in candidates if isinstance(n, int)):
+            pr = gh.rest("GET", f"repos/{repo}/pulls/{number}")
+            if pr.get("state") == "open" and (pr.get("head") or {}).get("sha") == head_sha:
+                numbers.append(number)
+        if numbers:
+            return numbers
+    return []
 
 
 STAGE_A_QUERY = """
@@ -922,7 +974,9 @@ def main() -> None:
 
     p1 = sub.add_parser("triage-one", help="Sync managed labels on one open PR")
     p1.add_argument("--repo", required=True)
-    p1.add_argument("--pr", type=int, required=True)
+    target = p1.add_mutually_exclusive_group(required=True)
+    target.add_argument("--pr", type=int)
+    target.add_argument("--head-sha", help="Triage every open PR whose head is this commit")
 
     p2 = sub.add_parser("build-feed", help="Generate queue.json for gate-passing PRs needing tests")
     p2.add_argument("--repo", required=True)
@@ -945,7 +999,14 @@ def main() -> None:
 
     gh = GitHubClient(token)
     if args.cmd == "triage-one":
-        cmd_triage_one(gh, args.repo, args.pr)
+        if args.pr is not None:
+            cmd_triage_one(gh, args.repo, args.pr)
+        else:
+            numbers = find_open_prs_for_sha(gh, args.repo, args.head_sha)
+            if not numbers:
+                print(f"No open PR has head {args.head_sha}; nothing to do.")
+            for number in numbers:
+                cmd_triage_one(gh, args.repo, number)
     elif args.cmd == "build-feed":
         cmd_build_feed(
             gh,
