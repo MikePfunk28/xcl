@@ -21,8 +21,11 @@ fn prog(list: &[(&str, &str, &[(&str, u64)], Option<u32>)]) -> Vec<u8> {
 #[test]
 fn a_single_split_wave_of_a_compute_group_exchanges_without_a_group_barrier() {
     use crate::gpu::recomp::CsInterface;
-    // v1 = lane 32's v0: the lower half needs the upper half's value
-    let code = prog(&[("V_READLANE_B32", "ENC_VOP3", &[("VDST", 1), ("SRC0", 256), ("SRC1", 160)], None)]);
+    // s1 = lane 32's v0, and a read of it: the lower half needs the upper half's value
+    let code = prog(&[
+        ("V_READLANE_B32", "ENC_VOP3", &[("VDST", 1), ("SRC0", 256), ("SRC1", 160)], None),
+        ("V_MOV_B32", "ENC_VOP1", &[("VDST", 2), ("SRC0", 1)], None),
+    ]);
     let o = KernelOptions { wave64: true, split: true, mem_windows: 1, sampler_base: 0 };
     let dis = |threads: u32, code: &[u8]| {
         let cs = CsInterface { threads: [threads, 1, 1], user_sgprs: 0, tgid: [false; 3], tg_size: false, tid_components: 1 };
@@ -81,6 +84,7 @@ fn a_single_split_wave_of_a_compute_group_exchanges_without_a_group_barrier() {
         ("V_LSHLREV_B32", "ENC_VOP2", &[("VDST", 1), ("SRC0", 138), ("VSRC1", 0)], None),
         ("DS_WRITE_B32", "ENC_DS", &[("ADDR", 1), ("DATA0", 0)], None),
         ("V_READLANE_B32", "ENC_VOP3", &[("VDST", 1), ("SRC0", 256), ("SRC1", 160)], None),
+        ("V_MOV_B32", "ENC_VOP1", &[("VDST", 2), ("SRC0", 1)], None),
     ]);
     let d = dis(64, &with_lds).unwrap();
     assert_eq!(syncs(&d), 1, "a group barrier at the exchange (LDS):

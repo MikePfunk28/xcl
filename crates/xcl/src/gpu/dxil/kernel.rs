@@ -92,6 +92,10 @@ pub struct Kernel {
 
 pub use super::module::split::DispatchChain;
 
+/// The most guest instructions of a split wave64 compute program whose hardware waves run
+/// apart (`mask_exchange::Plan::apart`).
+const APART_INSTRUCTIONS: usize = 256;
+
 pub fn dispatch_piece_limit() -> usize {
     std::env::var("XCL_DIRECT_SPLIT_INSTRUCTIONS").ok().and_then(|s| s.parse().ok()).unwrap_or(12_500)
 }
@@ -339,16 +343,32 @@ fn translate_on_this_thread(
         return Err("graphics whole-wave reduction needs the HLSL path".into());
     }
     let waterfall_ssamp = super::waterfall::collapse(&mut cfg);
-    // With LDS, a removed rendezvous can also order guest memory and larger slots
-    // would cut into the guest LDS. Keep its existing exchange schedule.
-    let masks = if (compute || matches!(entry, Entry::Mesh(_))) && split && std::env::var_os("XCL_X64_ALL_MASKS").is_none()
-        && !cfg.insts.iter().any(real_lds_access) {
-        super::mask_exchange::plan(&cfg)
-    } else { Default::default() };
-    let mut lw = Lw::new_with_slot(&cfg.insts, &leaders, o, &entry, masks.words);
+    // With LDS, larger slots would cut into the guest LDS (no batches), and an exchange
+    // that is left out could have put the two halves' LDS stores in order: compute asks
+    // for that order itself (`Lw::lds_store_order`), a mesh program keeps every exchange.
+    let lds = cfg.insts.iter().any(real_lds_access);
+    let planned = (compute || mesh && !lds) && split && std::env::var_os("XCL_X64_ALL_MASKS").is_none();
+    let tid = match &entry {
+        Entry::Compute(cs) => super::mask_exchange::Tid {
+            held: (0..3u32).filter(|&k| k == 0 || cs.tid_components > k).fold(0, |m, k| m | 1 << k),
+            wide: (0..3).filter(|&k| cs.threads[k] > 1).fold(0, |m, k| m | 1 << k),
+        },
+        _ => Default::default(),
+    };
+    let masks = if planned { super::mask_exchange::plan_of(&cfg, compute, !lds, compute, tid) } else { Default::default() };
+    // (a small program: a larger one may run as a dispatch chain, which replays the split
+    // form's thread numbers)
+    let apart = compute && masks.apart && !lds && cfg.insts.len() <= APART_INSTRUCTIONS;
+    let mut lw = Lw::new_with_slot(&cfg.insts, &leaders, o, &entry, masks.words, apart);
     lw.whole_live.extend(masks.demand);
     lw.mask_batch_end = masks.batch_end;
     lw.uniform_reads = masks.uniform_reads;
+    lw.local_branch = masks.local_branch;
+    lw.own_scc = masks.own_scc;
+    lw.meet_before = masks.meet;
+    lw.lane_waits = masks.lane;
+    lw.how = masks.how;
+    lw.lds_store_order = planned && lds;
     lw.waterfall_ssamp = waterfall_ssamp;
     // In non-kernel entries, constant data after the program is only reachable via `s_getpc_b64`
     // (which supplies `CODE_ADDRESS_HI`). Without `s_getpc_b64`, probing every loaded dword against
@@ -376,7 +396,7 @@ fn translate_on_this_thread(
             let (tid, gtid) = lw.setup_lanes_compute(cs.threads, uses_lds);
             lw.safe_barrier_init();
             let total = cs.threads.iter().try_fold(1u32, |a, &b| a.checked_mul(b)).unwrap_or(0);
-            if split && total != 0 && total % 64 == 0 && (!uses_lds || total == 64) {
+            if split && !lw.apart && total != 0 && total % 64 == 0 && (!uses_lds || total == 64) {
                 split_tid = Some(tid);
             } else if !o.wave64 && !uses_lds && cs.threads[1] * cs.threads[2] > 1 && total > 32 && total % 32 == 0 {
                 split_tid = Some(tid);
@@ -678,10 +698,10 @@ impl Lw {
     /// [`Lw::finish`]. #1426's block walk (`translate_on_this_thread`) and the recompiler's
     /// per-lane lowering (`recomp::lower_dxil`) both build their `Lw` here.
     pub fn new(insts: &[Decoded], leaders: &BTreeSet<u64>, o: KernelOptions, entry: &Entry) -> Lw {
-        Self::new_with_slot(insts, leaders, o, entry, 1)
+        Self::new_with_slot(insts, leaders, o, entry, 1, false)
     }
 
-    fn new_with_slot(insts: &[Decoded], leaders: &BTreeSet<u64>, o: KernelOptions, entry: &Entry, batch_words: u32) -> Lw {
+    fn new_with_slot(insts: &[Decoded], leaders: &BTreeSet<u64>, o: KernelOptions, entry: &Entry, batch_words: u32, apart: bool) -> Lw {
         let split = o.wave64 && o.split;
         let kernel = matches!(entry, Entry::Kernel);
         let cs = match entry {
@@ -770,6 +790,7 @@ impl Lw {
             lds_top: 8191,
             dpp_enable: None,
             partner: Partner::Present,
+            apart,
             mesh: None,
             geom: None,
             gfx: None,
@@ -778,6 +799,12 @@ impl Lw {
             ps_masks: Default::default(),
             mask_batch_end: Default::default(),
             uniform_reads: Default::default(),
+            local_branch: Default::default(),
+            own_scc: Default::default(),
+            lds_store_order: false,
+            meet_before: Default::default(),
+            lane_waits: Default::default(),
+            how: Default::default(),
             waterfall_ssamp: Default::default(),
             pending_masks: Vec::new(),
             guard_override: None,
@@ -840,6 +867,7 @@ impl Lw {
         if let (Some(t), true) = (group_threads, split) {
             lw.partner = match t {
                 0..=32 => Partner::Missing,
+                _ if apart => Partner::Missing,
                 // One console wave in two hardware halves. The halves of a compute or mesh
                 // group meet through the bounded counters, as those of larger groups do: a
                 // group barrier at every exchange hung NVIDIA GPUs when several such programs
@@ -1215,7 +1243,9 @@ pub fn compute_init(lw: &mut Lw, cs: &CsInterface, tid: Value, gtid: [Value; 3])
     // the wave's threads inside the thread limits: this hardware wave's ballot (all its lanes
     // are here yet), in the split form this half's word and the other half's (`partner_word`)
     let w = lw.s.wave_ballot(inside);
-    let (lo, hi, partner_lanes) = if lw.split {
+    let (lo, hi, partner_lanes) = if lw.apart {
+        (w[0], zero, Some(zero))
+    } else if lw.split {
         let partner = partner_word(lw, cs.threads, groups, last, tid);
         let n = lw.s.bit_count(super::ops::BitCount::Countbits, partner);
         let up = lw.upper;

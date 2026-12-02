@@ -47,7 +47,7 @@ impl Lw {
                 self.lds_top = if safe_bar { 8188 } else { 8191 };
             }
         } else {
-            if self.split {
+            if self.split && !self.apart {
                 let w = self.s.groupshared("xcl_xw", i32, 1);
                 self.xw = Some((w, 0));
                 if self.waves > 1 || self.partner == Partner::Spin {
@@ -102,7 +102,10 @@ impl Lw {
         let total = x * y * z;
         let lanes: u32 = if self.wave64 { 64 } else { 32 };
         let zero = self.c(0);
-        let tid = if self.split {
+        let tid = if self.apart {
+            // the threads as the group has them: no hardware wave counts on another
+            self.s.flattened_thread_id_in_group()
+        } else if self.split {
             let (xw, at) = self.xw.expect("split storage");
             let ai = self.c(at);
             let p = self.s.gs_ptr(xw, ai);
@@ -162,7 +165,10 @@ impl Lw {
         } else {
             self.s.flattened_thread_id_in_group()
         };
-        if self.split {
+        if self.apart {
+            self.spin_bases = None;
+            self.xn = zero;
+        } else if self.split {
             if self.partner == Partner::Spin {
                 let own = self.lshrc(tid, 5);
                 self.spin_bases = Some(self.exchange_bases(own));
@@ -189,7 +195,13 @@ impl Lw {
         self.lane31 = self.andc(lane, 31);
         self.upper = self.cmpc(Pred::UGe, lane, 32);
         self.half = self.lshrc(lane, 5);
-        let gtid = if self.split || y * z > 1 {
+        if self.apart {
+            // (a mask's bit of a lane is where the hardware wave has it, in the lower word)
+            self.lane31 = self.s.wave_lane_index();
+            self.upper = self.b(false);
+            self.half = zero;
+        }
+        let gtid = if !self.apart && (self.split || y * z > 1) {
             let kx = self.c(x);
             let kxy = self.c(x * y);
             let ky = self.c(y);
@@ -353,6 +365,8 @@ impl Lw {
             return Ok(());
         }
         let (wait, set) = crate::gpu::recomp::emit::x64_lds_order(name);
+        // no exchange may come between two stores any more
+        let wait = if self.lds_store_order { wait | set & crate::gpu::recomp::emit::LDS_WROTE } else { wait };
         if wait != 0 {
             let w = self.rd(VAR_XLW);
             // known while lowering in straight-line code: no test
@@ -399,6 +413,120 @@ impl Lw {
             }
             self.pending_masks = pending;
         }
+    }
+
+    /// Lazy form (`mask_exchange::Plan::meet`): before the instruction at `pc` the halves
+    /// meet and give each other what each holds alone: its own word of a mask pair, what a
+    /// lane read kept (`Lw::keep_lane`).
+    pub(super) fn meet_at(&mut self, pc: u64) {
+        use super::lower::{Dst, VAR_XLANE};
+        use super::mask_exchange::Item;
+        let Some(items) = self.meet_before.get(&pc).cloned() else { return };
+        let up = self.upper;
+        let words = |it: &Item| if let Item::Lane { exec: true, .. } = it { 2u32 } else { 1 };
+        let mut rest = &items[..];
+        while !rest.is_empty() {
+            // (more words than the slot has: several exchanges)
+            let (mut n, mut w) = (1, words(&rest[0]));
+            while n < rest.len() && w + words(&rest[n]) <= self.xslot {
+                w += words(&rest[n]);
+                n += 1;
+            }
+            let (items, later) = rest.split_at(n);
+            rest = later;
+            let mut vals = Vec::new();
+            for it in items {
+                match *it {
+                    Item::Pair(r) => {
+                        let (lo, hi) = (self.sreg(r as u64), self.sreg(r as u64 + 1));
+                        vals.push(self.sel(up, hi, lo));
+                    }
+                    Item::Lane { slot, exec, .. } => {
+                        vals.push(self.rd(VAR_XLANE + 2 * slot as u32));
+                        if exec {
+                            vals.push(self.rd(VAR_XLANE + 2 * slot as u32 + 1));
+                        }
+                    }
+                    Item::Reduce { slot, .. } => vals.push(self.rd(VAR_XLANE + 2 * slot as u32)),
+                }
+            }
+            let mut other = self.exchange_n(&vals).into_iter();
+            let mut vals = vals.into_iter();
+            for it in items {
+                let (Some(own), Some(o)) = (vals.next(), other.next()) else { break };
+                match *it {
+                    Item::Pair(r) => {
+                        let (lo, hi) = (self.sel(up, o, own), self.sel(up, own, o));
+                        self.write64(&Dst::S(r as u64), lo, hi);
+                    }
+                    // the half that has the lane
+                    Item::Lane { slot, dst, exec: false } => {
+                        let mine = self.rd(VAR_XLANE + 2 * slot as u32 + 1);
+                        let mine = self.nz(mine);
+                        let t = self.sel(mine, own, o);
+                        self.write32(&Dst::S(dst as u64), t);
+                    }
+                    // the two halves' lane 0 (this half's alone when the other has no lane)
+                    Item::Reduce { dst, op, .. } => {
+                        use super::mask_exchange::Fold;
+                        let t = match op {
+                            Fold::Or => self.or(own, o),
+                            Fold::And => self.and(own, o),
+                            Fold::Xor => self.xor(own, o),
+                            Fold::Add => self.add(own, o),
+                            Fold::UMin => self.umin(own, o),
+                            Fold::UMax => self.umax(own, o),
+                            Fold::IMin => self.imin(own, o),
+                            Fold::IMax => self.imax(own, o),
+                        };
+                        let xn = self.xn;
+                        let there = self.cmpc(Pred::Ne, xn, 0);
+                        let t = if matches!(self.partner, Partner::Missing) { own } else { self.sel(there, t, own) };
+                        self.write32(&Dst::S(dst as u64), t);
+                    }
+                    // the lower half's first lane in EXEC, else the upper's, else lane 0
+                    Item::Lane { dst, exec: true, .. } => {
+                        let (Some(has), Some(ohas)) = (vals.next(), other.next()) else { break };
+                        let (lv, uv) = (self.sel(up, o, own), self.sel(up, own, o));
+                        let (lh, uh) = (self.sel(up, ohas, has), self.sel(up, has, ohas));
+                        let (lh, uh) = (self.nz(lh), self.nz(uh));
+                        let t = self.sel(uh, uv, lv);
+                        let t = self.sel(lh, lv, t);
+                        self.write32(&Dst::S(dst as u64), t);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Lazy form (`mask_exchange::Plan::lane`): a lane read keeps what this half has of it
+    /// in `slot` until the halves next meet (`Lw::meet_at`): `v` of lane `l` and whether the
+    /// lane is in this half, or (no `l`) `v` of the half's first lane in EXEC (lane 0 with
+    /// none) and whether it has one.
+    pub(super) fn keep_lane(&mut self, slot: u8, v: Value, l: Option<Value>) {
+        use super::lower::VAR_XLANE;
+        let (l31, has) = match l {
+            Some(l) => {
+                let lh = self.lshrc(l, 5);
+                (self.andc(l, 31), self.cmp(Pred::Eq, lh, self.half))
+            }
+            None => self.own_first(),
+        };
+        let m = self.s.wave_read_lane_at(v, l31);
+        let has = self.u(has);
+        self.wr(VAR_XLANE + 2 * slot as u32, m);
+        self.wr(VAR_XLANE + 2 * slot as u32 + 1, has);
+    }
+
+    /// This half's first lane in EXEC as the hardware wave numbers it (lane 0 with none), and
+    /// whether it has one.
+    pub(super) fn own_first(&mut self) -> (Value, Value) {
+        let (el, eh) = self.exec_mask();
+        let own = self.sel(self.upper, eh, el);
+        let has = self.nz(own);
+        let f = self.firstbitlow(own);
+        let z = self.c(0);
+        (self.sel(has, f, z), has)
     }
 
     /// The halves meet with nothing to exchange.
