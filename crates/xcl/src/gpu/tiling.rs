@@ -1384,6 +1384,70 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "manual release-mode CPU timing on a mapped D3D12 upload heap"]
+    fn bench_volume_detile_pitched_upload_mapped() {
+        let cfg = PipeConfig { pipes_log2: 0, pkrs_log2: 0 };
+        let chain = Chain::new_3d(Layout::new_3d(5, 2, cfg).unwrap(), 129, 97, 19, 1, 1);
+        let level = chain.levels[0];
+        let row = level.width * 4;
+        let pitch = row.next_multiple_of(256);
+        let size = pitch * level.height * level.depth;
+        let mem: Vec<u8> = (0..chain.slice_bytes * chain.layers()).map(|n| (n.wrapping_mul(61) ^ (n >> 8)) as u8).collect();
+        // Match the previous per-element implementation, including allocation and zero-fill.
+        let old_linear = || {
+            let mut linear = vec![0u8; row * level.height * level.depth];
+            for z in 0..level.depth {
+                for y in 0..level.height {
+                    for x in 0..level.width {
+                        let src = chain.element_at_z(&level, x, y, z);
+                        if let Some(bytes) = mem.get(src..src + 4) {
+                            let offset = (z * level.height + y) * row + x * 4;
+                            linear[offset..offset + 4].copy_from_slice(bytes);
+                        }
+                    }
+                }
+            }
+            linear
+        };
+        let run = |method, dst: &mut [u8]| {
+            if method == 2 {
+                chain.detile_volume_into(&mem, 0, dst, pitch);
+            } else {
+                let linear = if method == 0 { old_linear() } else { chain.detile_volume(&mem, 0) };
+                for (out, src) in dst.chunks_exact_mut(pitch).zip(linear.chunks_exact(row)) {
+                    out[..row].copy_from_slice(src);
+                }
+            }
+            std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+        };
+        crate::gpu::recomp::runner::with_upload_pair(size, |[a, b]| {
+            let mut samples = [Vec::new(), Vec::new(), Vec::new()];
+            let mut expected = vec![0xa5; size];
+            run(0, &mut expected);
+            for trial in 0..36 {
+                for k in 0..3 {
+                    let method = if trial % 2 == 0 { (trial + k) % 3 } else { (trial + 3 - k) % 3 };
+                    let dst = if trial % 2 == 0 { &mut *a } else { &mut *b };
+                    if trial < 6 { dst.fill(0xa5); }
+                    let start = std::time::Instant::now();
+                    run(method, dst);
+                    let elapsed = start.elapsed();
+                    if trial < 6 {
+                        assert!(dst == expected, "mapped output or padding differs for method {method}");
+                    } else {
+                        samples[method].push(elapsed);
+                    }
+                }
+            }
+            for (name, times) in ["old elementwise + copy", "contiguous runs + copy", "direct pitched writes"].into_iter().zip(&mut samples) {
+                times.sort_unstable();
+                let median = (times[14] + times[15]) / 2;
+                eprintln!("volume {name}, 129x97x19 RGBA8, 30 trials: {median:?}");
+            }
+        });
+    }
+
+    #[test]
     #[ignore = "manual release-mode CPU timing"]
     fn bench_volume_detile_pitched_upload() {
         let cfg = PipeConfig { pipes_log2: 0, pkrs_log2: 0 };
