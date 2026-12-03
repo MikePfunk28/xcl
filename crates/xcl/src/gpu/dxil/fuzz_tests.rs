@@ -1290,6 +1290,287 @@ fn shader_flags_follow_plain_instruction_types() {
     }
 }
 
+/// Hand-reduced forms of the fuzz seeds that fail only on Intel's Arc driver (1939 on an Arc
+/// Pro B70, 32.0.101.8976), for bisecting on that hardware: `cargo test -p xcl --lib
+/// gpu::dxil::fuzz_tests::arc_reduced_seeds -- --ignored --nocapture`. Prints one PASS / FAIL
+/// line per variant and panics at the end if any failed.
+#[test]
+#[ignore]
+fn arc_reduced_seeds() {
+    use Opnd::{C, V};
+    if !matches!(runner::wave32_supported(), Ok(true)) {
+        eprintln!("SKIPPED: no wave32 GPU");
+        return;
+    }
+    let ins = |dst, op| Inst { dst, op };
+    // Seed 1161 shape (the device is suspended in CreateComputePipelineState, so one variant
+    // per process: `ARC_1161=n`): a switch on `sdiv -1, d` with d >= 1, so on -1 or 0, none of
+    // whose cases can be taken. x = in[lane] (two dwords), a = y & max.
+    if let Ok(n) = std::env::var("ARC_1161") {
+        let max = C(T::I32, 0x7FFF_FFFF);
+        // 3 = (x & max) | 1; 4 = y & max
+        let head = vec![ins(7, Op::Bin(BinOp::And, V(1), max)), ins(3, Op::Bin(BinOp::Or, V(7), C(T::I32, 1))), ins(4, Op::Bin(BinOp::And, V(2), max))];
+        let quot = ins(5, Op::Bin(BinOp::SDiv, C(T::I32, 0xFFFF_FFFF), V(3)));
+        // -1 or 0 without a division: (x & 1) - 1
+        let low = vec![ins(8, Op::Bin(BinOp::And, V(1), C(T::I32, 1))), ins(5, Op::Bin(BinOp::Sub, V(8), C(T::I32, 1)))];
+        // 0 or 1: x & 1
+        let bit = vec![ins(5, Op::Bin(BinOp::And, V(1), C(T::I32, 1)))];
+        let far: (u64, Vec<Inst>, Opnd) = (1605771170, vec![], C(T::I32, 0));
+        let six: (u64, Vec<Inst>, Opnd) = (6, vec![], V(4));
+        let (name, sel, cases): (&str, Vec<Inst>, Vec<(u64, Vec<Inst>, Opnd)>) = match n.as_str() {
+            "0" => ("switch (sdiv -1, d) { 6, 1605771170 }", vec![quot.clone()], vec![six.clone(), far.clone()]),
+            "1" => ("switch (sdiv -1, d) { 6 }", vec![quot.clone()], vec![six.clone()]),
+            "2" => ("switch (sdiv -1, d) { 0, 6 }", vec![quot.clone()], vec![(0, vec![], C(T::I32, 9)), six.clone()]),
+            "3" => ("switch ((x & 1) - 1) { 6, 1605771170 }", low.clone(), vec![six.clone(), far.clone()]),
+            "4" => ("switch (x & 1) { 6, 1605771170 }", bit.clone(), vec![six.clone(), far.clone()]),
+            "5" => ("switch (sdiv -1, d) { -1, 6 }", vec![quot.clone()], vec![(0xFFFF_FFFF, vec![], C(T::I32, 9)), six.clone()]),
+            "6" => ("switch (x & 1) { 6 }", bit.clone(), vec![six.clone()]),
+            "7" => ("switch (x & 1) { 0, 6 }", bit.clone(), vec![(0, vec![], C(T::I32, 9)), six.clone()]),
+            // (from here on the case's value `a` is written out as well, as in the seed)
+            "8" => ("switch (sdiv -1, d) { 6, 1605771170 }, a out", vec![quot.clone()], vec![six.clone(), far.clone()]),
+            "9" => ("switch (sdiv -1, d) { 6 }, a out", vec![quot.clone()], vec![six.clone()]),
+            "10" => ("switch (sdiv -1, d) { 0, 6 }, a out", vec![quot.clone()], vec![(0, vec![], C(T::I32, 9)), six.clone()]),
+            "11" => ("switch ((x & 1) - 1) { 6, 1605771170 }, a out", low.clone(), vec![six.clone(), far.clone()]),
+            "12" => ("switch (x & 1) { 6, 1605771170 }, a out", bit.clone(), vec![six.clone(), far.clone()]),
+            "13" => ("switch (x) { 6, 1605771170 }, a out", vec![ins(5, Op::Bin(BinOp::Or, V(1), C(T::I32, 0)))], vec![six.clone(), far.clone()]),
+            "14" => ("switch (x & 1) { 0, 6 }, a out", bit.clone(), vec![(0, vec![], C(T::I32, 9)), six.clone()]),
+            _ => panic!("ARC_1161: 0..=14"),
+        };
+        let outs = if n.parse::<u32>().unwrap() >= 8 { vec![6, 4] } else { vec![6] };
+        let mut insts = head;
+        insts.extend(sel);
+        let p = Prog { tys: vec![T::I32; 9], segs: vec![Seg::Load { slot: 0, dsts: vec![1, 2] }, Seg::Insts(insts), Seg::Switch { sel: V(5), cases, default: (vec![], V(0)), phi: 6 }], lane: 0, outs, gpu_safe: true };
+        let c = emit(&p);
+        check_valid(0, &c);
+        let mem = inputs(1161);
+        match runner::run_with(&c, &runner::KernelState::default(), &mem, &[], &[]) {
+            Err(e) => eprintln!("FAIL {n} {name}: {e}"),
+            Ok(r) => match interpret(&p, &mem).into_iter().find(|&(i, v)| r.raw[i] != v) {
+                None => eprintln!("PASS {n} {name}"),
+                Some((i, v)) => eprintln!("FAIL {n} {name}: res[{i}] = {:#x}, CPU {v:#x}", r.raw[i]),
+            },
+        }
+        return;
+    }
+    // A seed with parts taken out, for reducing by hand or by a script, one variant per process:
+    // `ARC_SEED=n`, `ARC_DROP_SEGS=i,j` (top-level segments replaced by constants for their
+    // values), `ARC_DROP_VALUES=a,b` (single instructions, wherever they are, likewise).
+    if let Ok(seed) = std::env::var("ARC_SEED") {
+        let seed: u64 = seed.parse().unwrap();
+        let list = |name: &str| -> Vec<usize> { std::env::var(name).map(|s| s.split(',').filter(|x| !x.is_empty()).map(|x| x.parse().unwrap()).collect()).unwrap_or_default() };
+        let (drop_segs, drop_values) = (list("ARC_DROP_SEGS"), list("ARC_DROP_VALUES"));
+        let mut p = generate(seed);
+        if !p.gpu_safe {
+            eprintln!("SKIP seed {seed}: not compared on a GPU");
+            return;
+        }
+        let tys = p.tys.clone();
+        let zero = |dst: usize| ins(dst, Op::Select(C(T::I1, 1), C(tys[dst], 0), C(tys[dst], 0)));
+        let strip = |v: &mut Vec<Inst>| {
+            for i in v.iter_mut() {
+                if drop_values.contains(&i.dst) {
+                    *i = zero(i.dst);
+                }
+            }
+        };
+        for (k, seg) in p.segs.iter_mut().enumerate() {
+            if drop_segs.contains(&k) {
+                let mut dsts = Vec::new();
+                let all = |v: &Vec<Inst>, dsts: &mut Vec<usize>| dsts.extend(v.iter().map(|i| i.dst));
+                match seg {
+                    Seg::Insts(v) => all(v, &mut dsts),
+                    Seg::Diamond { then_, else_, phis, .. } => {
+                        all(then_, &mut dsts);
+                        all(else_, &mut dsts);
+                        dsts.extend(phis.iter().map(|x| x.0));
+                    }
+                    Seg::Switch { cases, default, phi, .. } => {
+                        cases.iter().for_each(|c| all(&c.1, &mut dsts));
+                        all(&default.0, &mut dsts);
+                        dsts.push(*phi);
+                    }
+                    Seg::Loop { ctr, ctr_next, cond, accs, body, .. } => {
+                        dsts.extend([*ctr, *ctr_next, *cond]);
+                        dsts.extend(accs.iter().map(|x| x.0));
+                        all(body, &mut dsts);
+                    }
+                    Seg::GsExchange { dst, .. } | Seg::GsAtomic { dst, .. } | Seg::Wave { dst, .. } => dsts.push(*dst),
+                    Seg::Load { dsts: d, .. } => dsts.extend(d.iter().copied()),
+                }
+                *seg = Seg::Insts(dsts.into_iter().map(zero).collect());
+                continue;
+            }
+            match seg {
+                Seg::Insts(v) => strip(v),
+                Seg::Diamond { then_, else_, .. } => {
+                    strip(then_);
+                    strip(else_);
+                }
+                Seg::Switch { cases, default, .. } => {
+                    cases.iter_mut().for_each(|c| strip(&mut c.1));
+                    strip(&mut default.0);
+                }
+                Seg::Loop { body, .. } => strip(body),
+                _ => {}
+            }
+        }
+        // `ARC_KEEP_OUTS=a,b`: only these values are written out. `ARC_PRUNE=1`: instructions
+        // nothing uses are taken out altogether (not the loads, loops and phis).
+        let keep = list("ARC_KEEP_OUTS");
+        if !keep.is_empty() {
+            p.outs.retain(|o| keep.contains(o));
+        }
+        if std::env::var("ARC_PRUNE").is_ok() {
+            fn uses(op: &Op, used: &mut Vec<usize>) {
+                let mut u = |o: &Opnd| {
+                    if let Opnd::V(v) = o {
+                        used.push(*v)
+                    }
+                };
+                match op {
+                    Op::Bin(_, a, b) | Op::FBin(_, a, b, _) | Op::Cmp(_, a, b) | Op::DxBin(_, a, b) => {
+                        u(a);
+                        u(b)
+                    }
+                    Op::Select(a, b, c) => {
+                        u(a);
+                        u(b);
+                        u(c)
+                    }
+                    Op::Cast(_, a, _) | Op::DxUn(_, a) => u(a),
+                }
+            }
+            loop {
+                let mut used = p.outs.clone();
+                let mut o = |x: &Opnd, used: &mut Vec<usize>| {
+                    if let Opnd::V(v) = x {
+                        used.push(*v)
+                    }
+                };
+                for seg in &p.segs {
+                    match seg {
+                        Seg::Insts(v) => v.iter().for_each(|i| uses(&i.op, &mut used)),
+                        Seg::Diamond { cond, then_, else_, phis, .. } => {
+                            o(cond, &mut used);
+                            then_.iter().chain(else_).for_each(|i| uses(&i.op, &mut used));
+                            phis.iter().for_each(|x| {
+                                o(&x.1, &mut used);
+                                o(&x.2, &mut used)
+                            });
+                        }
+                        Seg::Switch { sel, cases, default, .. } => {
+                            o(sel, &mut used);
+                            cases.iter().for_each(|c| {
+                                c.1.iter().for_each(|i| uses(&i.op, &mut used));
+                                o(&c.2, &mut used)
+                            });
+                            default.0.iter().for_each(|i| uses(&i.op, &mut used));
+                            o(&default.1, &mut used);
+                        }
+                        Seg::Loop { trip, accs, body, .. } => {
+                            o(trip, &mut used);
+                            body.iter().for_each(|i| uses(&i.op, &mut used));
+                            accs.iter().for_each(|x| {
+                                o(&x.1, &mut used);
+                                o(&x.2, &mut used)
+                            });
+                        }
+                        Seg::GsExchange { v, .. } | Seg::GsAtomic { v, .. } | Seg::Wave { v, .. } => o(v, &mut used),
+                        Seg::Load { .. } => {}
+                    }
+                }
+                let mut removed = 0;
+                let mut prune = |v: &mut Vec<Inst>| {
+                    let n = v.len();
+                    v.retain(|i| used.contains(&i.dst));
+                    removed += n - v.len();
+                };
+                for seg in p.segs.iter_mut() {
+                    match seg {
+                        Seg::Insts(v) => prune(v),
+                        Seg::Diamond { then_, else_, .. } => {
+                            prune(then_);
+                            prune(else_)
+                        }
+                        Seg::Switch { cases, default, .. } => {
+                            cases.iter_mut().for_each(|c| prune(&mut c.1));
+                            prune(&mut default.0)
+                        }
+                        _ => {}
+                    }
+                }
+                if removed == 0 {
+                    break;
+                }
+            }
+            p.segs.retain(|s| !matches!(s, Seg::Insts(v) if v.is_empty()));
+            eprintln!("pruned program: {:?}
+outs: {:?}", p.segs, p.outs);
+        }
+        let c = emit(&p);
+        check_valid(seed, &c);
+        let mem = inputs(seed);
+        match runner::run_with(&c, &runner::KernelState::default(), &mem, &[], &[]) {
+            Err(e) => eprintln!("FAIL seed {seed} without segments {drop_segs:?}, values {drop_values:?}: {e}"),
+            Ok(r) => {
+                let bad = interpret(&p, &mem).into_iter().filter(|&(i, v)| r.raw[i] != v).count();
+                eprintln!("{} seed {seed} without segments {drop_segs:?}, values {drop_values:?}: {bad} mismatching dwords", if bad == 0 { "PASS" } else { "FAIL" });
+            }
+        }
+        return;
+    }
+    // Seed 1939 shape: x = in0[lane]; y = in1[lane]; d = (y & mask) | 1; x % d, unsigned
+    // (and signed beside it, as in the seed).
+    let rem = |mask: Option<u32>, op: BinOp, signed_too: bool| {
+        let mut insts = Vec::new();
+        let y = match mask {
+            Some(m) => {
+                insts.push(ins(3, Op::Bin(BinOp::And, V(2), C(T::I32, m as u64))));
+                V(3)
+            }
+            None => V(2),
+        };
+        insts.push(ins(4, Op::Bin(BinOp::Or, y, C(T::I32, 1))));
+        insts.push(ins(5, Op::Bin(op, V(1), V(4))));
+        let mut outs = vec![5];
+        if signed_too {
+            insts.push(ins(6, Op::Bin(BinOp::SRem, V(1), V(4))));
+            outs.push(6);
+        }
+        Prog { tys: vec![T::I32; 7], segs: vec![Seg::Load { slot: 0, dsts: vec![1] }, Seg::Load { slot: 1, dsts: vec![2] }, Seg::Insts(insts)], lane: 0, outs, gpu_safe: true }
+    };
+    let progs = [
+        ("urem x, (y & 0x7fffffff) | 1", rem(Some(0x7FFF_FFFF), BinOp::URem, false)),
+        ("urem x, (y & 0x7fffffff) | 1, srem of the same beside it", rem(Some(0x7FFF_FFFF), BinOp::URem, true)),
+        ("urem x, y | 1", rem(None, BinOp::URem, false)),
+        ("urem x, (y & 0xffff) | 1", rem(Some(0xFFFF), BinOp::URem, false)),
+        ("udiv x, (y & 0x7fffffff) | 1", rem(Some(0x7FFF_FFFF), BinOp::UDiv, false)),
+        ("udiv x, y | 1", rem(None, BinOp::UDiv, false)),
+    ];
+    let mut failed = 0;
+    for (name, p) in &progs {
+        let c = emit(p);
+        check_valid(0, &c);
+        let mem = inputs(1939);
+        let r = runner::run_with(&c, &runner::KernelState::default(), &mem, &[], &[]).unwrap_or_else(|e| panic!("{name}: GPU run: {e}"));
+        let bad: Vec<_> = interpret(p, &mem).into_iter().filter(|&(i, v)| r.raw[i] != v).collect();
+        match bad.first() {
+            None => eprintln!("PASS {name}"),
+            Some(&(i, v)) => {
+                failed += 1;
+                eprintln!("FAIL {name}: {} mismatching dwords, first res[{i}] = {:#x}, CPU {v:#x}", bad.len(), r.raw[i]);
+            }
+        }
+    }
+    let p = generate(1939);
+    let (c, mem) = (emit(&p), inputs(1939));
+    let r = runner::run_with(&c, &runner::KernelState::default(), &mem, &[], &[]).unwrap_or_else(|e| panic!("seed 1939: GPU run: {e}"));
+    let bad = interpret(&p, &mem).into_iter().filter(|&(i, v)| r.raw[i] != v).count();
+    eprintln!("{} full seed 1939: {bad} mismatching dwords", if bad == 0 { "PASS" } else { "FAIL" });
+    failed += (bad != 0) as usize;
+    assert_eq!(failed, 0, "{failed} Arc repro variants failed");
+}
+
 /// Hand-reduced forms of the fuzz seeds that fail only on AMD (722 and 1599
 /// on RDNA4, amdxc64; 540 on RDNA2, a gfx1036 iGPU), for bisecting on that
 /// hardware: `cargo test -p xcl --lib
