@@ -215,7 +215,7 @@ impl Lw {
             let off = self.sub(a, k);
             let q = self.lshrc(off, 2);
             let q = self.addc(q, first);
-            blocks.push((off, q, 4 * len));
+            blocks.push((off, q, first, 4 * len));
             first += len;
         }
         let z = self.c(0);
@@ -224,8 +224,16 @@ impl Lw {
             .map(|(i, v)| {
                 let i = i as u32;
                 let (mut inside, mut idx) = (None, z);
-                for &(off, q, bytes) in &blocks {
-                    let (o, q) = if i == 0 { (off, q) } else { (self.addc(off, 4 * i), self.addc(q, i)) };
+                for &(off, q, first, bytes) in &blocks {
+                    // (a later dword's index from its own offset: the first one's is
+                    // 0x3FFF_FFFF and up when the load starts before the block)
+                    let (o, q) = if i == 0 {
+                        (off, q)
+                    } else {
+                        let o = self.addc(off, 4 * i);
+                        let q = self.lshrc(o, 2);
+                        (o, self.addc(q, first))
+                    };
                     let c = self.cmpc(Pred::ULt, o, bytes);
                     idx = self.sel(c, q, idx);
                     inside = Some(match inside {
