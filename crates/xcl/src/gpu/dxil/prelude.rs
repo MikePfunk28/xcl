@@ -6,9 +6,9 @@ use super::lower::Lw;
 use super::module::{BinOp, Pred, Value};
 use super::ops_core::op;
 
-/// Native RDNA float lowering (`XCL_RDNA_FLOAT`, default on, `=0` disables): emits single-op
-/// `dx.op.unary(Frc)` for `v_fract_f32` and eliminates redundant `== 0` checks in `mul_legacy` /
-/// `fma_legacy` whenever an operand is a known finite non-zero (or zero) constant.
+/// Native RDNA float lowering (`XCL_RDNA_FLOAT`, default on, `=0` disables): eliminates redundant
+/// `== 0` checks in `mul_legacy` / `fma_legacy` whenever an operand is a known finite non-zero
+/// (or zero) constant.
 pub fn rdna_float_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("XCL_RDNA_FLOAT").map_or(true, |v| v.trim() != "0"))
@@ -80,14 +80,11 @@ impl Lw {
 
     /// `fract_f`: x - floor(x), below 1.0.
     pub fn fract_f(&mut self, x: Value) -> Value {
-        // RDNA's v_fract_f32 never returns 1.0: a tiny negative x gives 0x3F7FFFFF. The native Frc
-        // may round that to 1.0 (NVIDIA does), so its result keeps the same clamp.
-        let r = if rdna_float_enabled() {
-            self.un(op::FRC, x)
-        } else {
-            let fl = self.un(op::ROUND_NI, x);
-            self.fsub(x, fl)
-        };
+        // RDNA's v_fract_f32 never returns 1.0: a tiny negative x gives 0x3F7FFFFF. The subtraction
+        // may round that to 1.0, so its result is clamped. (Not the native Frc: Intel's Arc driver
+        // returns the value one ulp low for a negative x.)
+        let fl = self.un(op::ROUND_NI, x);
+        let r = self.fsub(x, fl);
         let one = self.fc(1.0);
         let ge = self.fcmp(Pred::FOGe, r, one);
         let k = self.s.m.f32c(0x3F7F_FFFF);
